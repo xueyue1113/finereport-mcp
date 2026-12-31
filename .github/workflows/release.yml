@@ -1,0 +1,48 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install package
+        run: pip install --upgrade pip && pip install -e .
+
+      - name: Run OSS hygiene checks
+        run: python -B -X utf8 scripts/check_oss_hygiene.py
+
+      - name: Run core unit tests
+        run: python -B -X utf8 tests/test_core_unit.py
+
+      - name: Build release artifacts
+        id: build
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          python -B -X utf8 scripts/build_release.py \
+            --version "$VERSION" \
+            --download-url "https://github.com/${GITHUB_REPOSITORY}/releases/download/${GITHUB_REF_NAME}/finereport-mcp-${VERSION}.tar.gz" \
+            --out-dir dist
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/finereport-mcp-${{ steps.build.outputs.version }}.tar.gz
+            dist/manifest.json
+          generate_release_notes: true

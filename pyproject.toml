@@ -1,0 +1,37 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "finereport-mcp"
+version = "1.0.0"
+description = "Enterprise FineReport 11.5 MCP & AI Gateway with encrypted sessions, multi-server routing, and CPT/FRM structuring"
+readme = "README.md"
+requires-python = ">=3.10"
+license = {text = "Apache-2.0"}
+authors = [
+    {name = "FineReport MCP Contributors"}
+]
+dependencies = [
+    "fastapi>=0.115.0",
+    "uvicorn>=0.32.0",
+    "httpx>=0.28.0",
+    "pydantic>=2.10.0",
+    "mcp>=2.0.0",
+    "openpyxl>=3.1.5",
+    "xlrd>=2.0.1",
+    "python-calamine>=0.3.0",
+    "cryptography>=42.0.0",
+    "certifi>=2024.0.0",
+]
+
+[project.scripts]
+finereport-mcp = "finereport_mcp.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/xueyue1113/finereport-mcp"
+Repository = "https://github.com/xueyue1113/finereport-mcp"
+Issues = "https://github.com/xueyue1113/finereport-mcp/issues"
+
+[tool.setuptools.packages.find]
+include = ["finereport_mcp*"]
