@@ -28,7 +28,7 @@ Python 版本要求：`>= 3.10`。
 # 1. 开源卫生检查（零 # 注释、零敏感词、零 CDN、MCP 工具契约与体积预算）
 python scripts/check_oss_hygiene.py
 
-# 2. 46 组离线单元测试
+# 2. 47 组离线单元测试
 python tests/test_core_unit.py
 ```
 

@@ -4,7 +4,7 @@ import re
 import shutil
 import xml.etree.ElementTree as ET
 import zipfile
-from typing import Any, AsyncIterator, Dict, List, Optional, Tuple
+from typing import Any, AsyncIterator, Callable, Dict, List, Optional, Tuple
 
 
 _CN_MOBILE_RE = re.compile(r"(?<!\d)(1[3-9]\d{9})(?!\d)")
@@ -26,12 +26,15 @@ def mask_inline_text(value: Any) -> Any:
 
 
 def _mask_inline_patterns(value: Any) -> Any:
-    if not isinstance(value, str):
+    if not isinstance(value, str) or len(value) < 6:
         return value
-    s = _CN_MOBILE_RE.sub(lambda m: f"{m.group(1)[:3]}****{m.group(1)[-4:]}", value)
-    s = _CN_IDCARD_RE.sub(lambda m: f"{m.group(1)[:6]}********{m.group(1)[-4:]}", s)
-    s = _EMAIL_INLINE_RE.sub(lambda m: _mask_email_parts(m.group(1), m.group(2)), s)
-    s = _BANK_CARD_INLINE_RE.sub(lambda m: f"{m.group(1)[:4]}****{m.group(1)[-4:]}", s)
+    s = value
+    if len(s) >= 11 and any("0" <= ch <= "9" for ch in s):
+        s = _CN_MOBILE_RE.sub(lambda m: f"{m.group(1)[:3]}****{m.group(1)[-4:]}", s)
+        s = _CN_IDCARD_RE.sub(lambda m: f"{m.group(1)[:6]}********{m.group(1)[-4:]}", s)
+        s = _BANK_CARD_INLINE_RE.sub(lambda m: f"{m.group(1)[:4]}****{m.group(1)[-4:]}", s)
+    if "@" in s:
+        s = _EMAIL_INLINE_RE.sub(lambda m: _mask_email_parts(m.group(1), m.group(2)), s)
     return s
 
 
@@ -329,12 +332,45 @@ def _xlsx_cell_text(c: Any, sst: List[str]) -> str:
     return (v.text or "") if v is not None else ""
 
 
-def _mask_one_sheet_xml(xml_bytes: bytes, sst: List[str], rules: List[Dict[str, Any]]) -> Tuple[bytes, int]:
+_WS_XML_NAME_RE = re.compile(r"^xl/worksheets/[^/]+\.xml$")
+
+
+def _xlsx_cell_sst_index(c: Any, sst_len: int) -> Optional[int]:
+    if (c.get("t") or "") != "s":
+        return None
+    v = c.find(f"{{{_XLSX_NS}}}v")
+    if v is None or not v.text:
+        return None
+    try:
+        idx = int(v.text)
+    except Exception:
+        return None
+    return idx if 0 <= idx < sst_len else None
+
+
+def _scrub_shared_strings_xml(raw_xml: bytes, scrub_map: Dict[int, str]) -> bytes:
+    _et_setup_ns()
+    root = ET.fromstring(raw_xml)
+    for idx, si in enumerate(root.findall(f"{{{_XLSX_NS}}}si")):
+        if idx not in scrub_map:
+            continue
+        for ch in list(si):
+            si.remove(ch)
+        t_el = ET.SubElement(si, f"{{{_XLSX_NS}}}t")
+        t_el.set("{http://www.w3.org/XML/1998/namespace}space", "preserve")
+        t_el.text = scrub_map[idx]
+    return ET.tostring(root, encoding="utf-8", xml_declaration=True)
+
+
+def _mask_one_sheet_xml(
+    xml_bytes: bytes, sst: List[str], rules: List[Dict[str, Any]]
+) -> Tuple[bytes, int, Dict[int, str], set]:
     _et_setup_ns()
     root = ET.fromstring(xml_bytes)
     sheet_data = root.find(f"{{{_XLSX_NS}}}sheetData")
     if sheet_data is None:
-        return xml_bytes, 0
+        return xml_bytes, 0, {}, set()
+    sst_len = len(sst)
     rows_info = []
     row_rules_by_num: Dict[int, Dict[str, Dict[str, Any]]] = {}
     best_header = None
@@ -352,8 +388,9 @@ def _mask_one_sheet_xml(xml_bytes: bytes, sst: List[str], rules: List[Dict[str, 
             if not c.tag.endswith("c"):
                 continue
             col = _col_letters(c.get("r"))
-            txt = _xlsx_cell_text(c, sst)
-            cells.append((col, txt, c))
+            sst_idx = _xlsx_cell_sst_index(c, sst_len)
+            txt = sst[sst_idx] if sst_idx is not None else _xlsx_cell_text(c, sst)
+            cells.append((col, txt, c, sst_idx))
             rule = match_rule_for_field(txt, rules)
             if rule and col and col not in col_rules_here:
                 col_rules_here[col] = rule
@@ -364,7 +401,13 @@ def _mask_one_sheet_xml(xml_bytes: bytes, sst: List[str], rules: List[Dict[str, 
             best_header = rnum
             best_cols = col_rules_here
     if best_header is None or not best_cols:
-        return xml_bytes, 0
+        kept_all = {
+            sst_idx
+            for _rnum, cells in rows_info
+            for _col, _txt, _c, sst_idx in cells
+            if sst_idx is not None
+        }
+        return xml_bytes, 0, {}, kept_all
     header_start = best_header
     header_end = best_header
     if best_header <= 15:
@@ -378,16 +421,27 @@ def _mask_one_sheet_xml(xml_bytes: bytes, sst: List[str], rules: List[Dict[str, 
                 merged_cols[col] = rule
         best_cols = merged_cols
     masked_count = 0
+    replaced_sst_map: Dict[int, str] = {}
+    kept_sst_indices: set = set()
     for rnum, cells in rows_info:
         if rnum <= header_end:
+            for _col, _txt, _c, sst_idx in cells:
+                if sst_idx is not None:
+                    kept_sst_indices.add(sst_idx)
             continue
-        for col, txt, c in cells:
+        for col, txt, c, sst_idx in cells:
             rule = best_cols.get(col)
             if not rule or txt == "":
+                if sst_idx is not None:
+                    kept_sst_indices.add(sst_idx)
                 continue
             new_txt = str(apply_rule_to_value(txt, rule))
             if new_txt == txt:
+                if sst_idx is not None:
+                    kept_sst_indices.add(sst_idx)
                 continue
+            if sst_idx is not None:
+                replaced_sst_map[sst_idx] = new_txt
             for tag_suffix in ("v", "is", "f"):
                 child = c.find(f"{{{_XLSX_NS}}}{tag_suffix}")
                 if child is not None:
@@ -399,36 +453,104 @@ def _mask_one_sheet_xml(xml_bytes: bytes, sst: List[str], rules: List[Dict[str, 
             t_el.text = new_txt
             masked_count += 1
     if masked_count == 0:
-        return xml_bytes, 0
-    return ET.tostring(root, encoding="utf-8", xml_declaration=True), masked_count
+        return xml_bytes, 0, {}, kept_sst_indices
+    return ET.tostring(root, encoding="utf-8", xml_declaration=True), masked_count, replaced_sst_map, kept_sst_indices
 
 
-def mask_xlsx_bytes(data: bytes, rules: Optional[List[Dict[str, Any]]] = None) -> Tuple[bytes, int]:
-    """给原生导出 xlsx 按规则做字段级脱敏（按列改 inlineStr、保留样式与共享表、剔除公式防重算）。异常向上抛由调用方 Fail-Closed。"""
-    norm_rules = rules if rules is not None else DEFAULT_MASK_RULES
-    norm_rules = normalize_mask_rules(norm_rules)
-    if not data or not norm_rules or not data.startswith(b"PK\x03\x04"):
+def transform_xlsx_bytes(
+    data: bytes,
+    rules: Optional[List[Dict[str, Any]]] = None,
+    mask_enabled: bool = True,
+    watermark_text: str = "",
+    watermark_sheet_fn: Optional[Callable[[str, str], str]] = None,
+) -> Tuple[bytes, int]:
+    """单遍处理 xlsx 或内含 xlsx 的 zip：按规则字段级脱敏、擦除 sharedStrings.xml 残留明文，并在同一次写出前注入页脚水印。
+
+    脱敏异常向上抛由调用方 Fail-Closed；仅水印异常会安全保留未加水印的当前 sheet XML。
+    """
+    norm_rules = normalize_mask_rules(rules if rules is not None else DEFAULT_MASK_RULES) if mask_enabled else []
+    do_mask = bool(mask_enabled and norm_rules)
+    do_wm = bool(watermark_text and watermark_sheet_fn is not None)
+    if not data or (not do_mask and not do_wm) or not data.startswith(b"PK\x03\x04"):
         return data, 0
     if not zipfile.is_zipfile(io.BytesIO(data)):
         return data, 0
-    sst: List[str] = []
     with zipfile.ZipFile(io.BytesIO(data), "r") as zin:
         names = set(zin.namelist())
-        if "xl/sharedStrings.xml" in names:
+        is_workbook = "xl/workbook.xml" in names or any(_WS_XML_NAME_RE.match(n) for n in names)
+        if not is_workbook:
+            total_zip_masked = 0
+            modified_any = False
+            out = io.BytesIO()
+            with zipfile.ZipFile(out, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=1) as zout:
+                for info in zin.infolist():
+                    name = info.filename
+                    if name.lower().endswith(".xlsx") and not name.startswith("__MACOSX/"):
+                        sub_in = zin.read(name)
+                        sub_out, sub_cnt = transform_xlsx_bytes(
+                            sub_in,
+                            rules=norm_rules,
+                            mask_enabled=do_mask,
+                            watermark_text=watermark_text,
+                            watermark_sheet_fn=watermark_sheet_fn,
+                        )
+                        total_zip_masked += sub_cnt
+                        if sub_out is not sub_in and sub_out != sub_in:
+                            modified_any = True
+                        fresh = zipfile.ZipInfo(name, date_time=info.date_time)
+                        fresh.compress_type = zipfile.ZIP_DEFLATED
+                        fresh.external_attr = info.external_attr
+                        zout.writestr(fresh, sub_out, compress_type=zipfile.ZIP_DEFLATED, compresslevel=1)
+                    else:
+                        fresh = zipfile.ZipInfo(name, date_time=info.date_time)
+                        fresh.compress_type = info.compress_type
+                        fresh.external_attr = info.external_attr
+                        with zin.open(info) as rf, zout.open(fresh, mode="w", force_zip64=True) as wf:
+                            shutil.copyfileobj(rf, wf, length=1024 * 1024)
+            return (out.getvalue(), total_zip_masked) if modified_any else (data, 0)
+
+        sst: List[str] = []
+        sst_raw: Optional[bytes] = None
+        if do_mask and "xl/sharedStrings.xml" in names:
             _et_setup_ns()
-            sroot = ET.fromstring(zin.read("xl/sharedStrings.xml"))
+            sst_raw = zin.read("xl/sharedStrings.xml")
+            sroot = ET.fromstring(sst_raw)
             for si in sroot.findall(f"{{{_XLSX_NS}}}si"):
                 sst.append("".join(t.text or "" for t in si.iter(f"{{{_XLSX_NS}}}t")))
-    ws_blobs: Dict[str, Tuple[bytes, int]] = {}
-    total_masked = 0
-    with zipfile.ZipFile(io.BytesIO(data), "r") as zin:
+
+        ws_blobs: Dict[str, bytes] = {}
+        replaced_sst_all: Dict[int, str] = {}
+        kept_sst_all: set = set()
+        total_masked = 0
         for name in zin.namelist():
-            if re.match(r"^xl/worksheets/[^/]+\.xml$", name):
-                nb, cnt = _mask_one_sheet_xml(zin.read(name), sst, norm_rules)
-                ws_blobs[name] = (nb, cnt)
+            if not _WS_XML_NAME_RE.match(name):
+                continue
+            raw_ws = zin.read(name)
+            payload = raw_ws
+            if do_mask:
+                nb, cnt, rep_map, kept_set = _mask_one_sheet_xml(raw_ws, sst, norm_rules)
+                payload = nb
                 total_masked += cnt
-        if total_masked == 0:
+                if rep_map:
+                    replaced_sst_all.update(rep_map)
+                if kept_set:
+                    kept_sst_all.update(kept_set)
+            if do_wm and watermark_sheet_fn is not None:
+                try:
+                    payload = watermark_sheet_fn(payload.decode("utf-8"), watermark_text).encode("utf-8")
+                except Exception:
+                    pass
+            if payload is not raw_ws:
+                ws_blobs[name] = payload
+
+        scrub_map = (
+            {idx: txt for idx, txt in replaced_sst_all.items() if idx not in kept_sst_all}
+            if do_mask and replaced_sst_all
+            else {}
+        )
+        if total_masked == 0 and not scrub_map and not ws_blobs:
             return data, 0
+        sst_out = _scrub_shared_strings_xml(sst_raw, scrub_map) if (scrub_map and sst_raw is not None) else None
         out = io.BytesIO()
         with zipfile.ZipFile(out, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=1) as zout:
             for info in zin.infolist():
@@ -437,13 +559,20 @@ def mask_xlsx_bytes(data: bytes, rules: Optional[List[Dict[str, Any]]] = None) -
                 fresh.compress_type = info.compress_type
                 fresh.external_attr = info.external_attr
                 if name in ws_blobs:
-                    payload = ws_blobs[name][0]
                     with zout.open(fresh, mode="w", force_zip64=True) as wf:
-                        wf.write(payload)
+                        wf.write(ws_blobs[name])
+                elif name == "xl/sharedStrings.xml" and sst_out is not None:
+                    with zout.open(fresh, mode="w", force_zip64=True) as wf:
+                        wf.write(sst_out)
                 else:
                     with zin.open(info) as rf, zout.open(fresh, mode="w", force_zip64=True) as wf:
                         shutil.copyfileobj(rf, wf, length=1024 * 1024)
-    return out.getvalue(), total_masked
+        return out.getvalue(), total_masked
+
+
+def mask_xlsx_bytes(data: bytes, rules: Optional[List[Dict[str, Any]]] = None) -> Tuple[bytes, int]:
+    """给原生导出 xlsx 按规则做字段级脱敏（按列改 inlineStr、擦除共享表残留明文、保留样式、剔除公式防重算）。异常向上抛由调用方 Fail-Closed。"""
+    return transform_xlsx_bytes(data, rules=rules, mask_enabled=True, watermark_text="", watermark_sheet_fn=None)
 
 
 def mask_csv_text(text: str, rules: Optional[List[Dict[str, Any]]] = None) -> Tuple[str, int]:
@@ -533,11 +662,30 @@ async def mask_csv_chunks_stream(
     def _drain(final: bool = False):
         nonlocal started
         out = []
-        while buf:
-            in_q = False
-            pos = 0
+        n = len(buf)
+        consumed = 0
+        in_q = False
+        scan_pos = 0
+        while consumed < n:
+            nl_idx = buf.find(b"\n", scan_pos)
+            if nl_idx < 0:
+                break
+            q_idx = buf.find(b'"', scan_pos, nl_idx)
+            if q_idx < 0 and not in_q:
+                seg = bytes(buf[consumed:nl_idx])
+                consumed = nl_idx + 1
+                scan_pos = consumed
+                if seg.endswith(b"\r"):
+                    seg = seg[:-1]
+                    eol = b"\r\n"
+                else:
+                    eol = b"\n"
+                prefix = bom_bytes if not started else b""
+                started = True
+                out.append(prefix + _emit_line(seg, eol))
+                continue
+            pos = q_idx if (q_idx >= 0 and not in_q) else scan_pos
             end_idx = -1
-            n = len(buf)
             while pos < n:
                 ch_b = buf[pos]
                 if ch_b == 0x22:
@@ -551,8 +699,10 @@ async def mask_csv_chunks_stream(
                 pos += 1
             if end_idx < 0:
                 break
-            seg = bytes(buf[:end_idx])
-            del buf[:end_idx + 1]
+            in_q = False
+            seg = bytes(buf[consumed:end_idx])
+            consumed = end_idx + 1
+            scan_pos = consumed
             if seg.endswith(b"\r"):
                 seg = seg[:-1]
                 eol = b"\r\n"
@@ -561,6 +711,8 @@ async def mask_csv_chunks_stream(
             prefix = bom_bytes if not started else b""
             started = True
             out.append(prefix + _emit_line(seg, eol))
+        if consumed:
+            del buf[:consumed]
         if final and buf:
             seg = bytes(buf)
             buf.clear()

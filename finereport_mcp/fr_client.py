@@ -2080,6 +2080,21 @@ def _stamp_xlsx_stream_to_bytes(src_obj: Any, stamp_text: str) -> bytes:
     return out.getvalue()
 
 
+def build_export_watermark_text(
+    user_id: str = "", user_name: str = "", ts: Optional[str] = None
+) -> str:
+    """构造导出溯源水印文本（复用既有格式化与净化逻辑）。"""
+    uid_raw = str(user_id or "").strip()
+    uid = _hf_clean_val(uid_raw)
+    uname_raw = re.sub(r"[\x00-\x1f]+", " ", str(user_name or "")).strip()
+    if uid_raw and uname_raw:
+        uname_raw = re.sub(r"[（(]\s*" + re.escape(uid_raw) + r"\s*[）)]$", "", uname_raw).strip()
+    uname = _hf_clean_val(uname_raw)
+    ts_clean = re.sub(r"[\x00-\x1f]+", " ", str(ts or datetime.now().strftime("%Y-%m-%d %H:%M:%S"))).strip()
+    who = f"{uid}（{uname}）" if uname and uname != uid else (uid or uname)
+    return f"导出：{who} · {ts_clean}" if who else f"导出时间：{ts_clean}"
+
+
 def stamp_export_watermark_bytes(
     data: bytes, user_id: str = "", user_name: str = "", ts: Optional[str] = None
 ) -> bytes:
@@ -2090,15 +2105,7 @@ def stamp_export_watermark_bytes(
     try:
         if not data or not data.startswith(b"PK\x03\x04"):
             return data
-        uid_raw = str(user_id or "").strip()
-        uid = _hf_clean_val(uid_raw)
-        uname_raw = re.sub(r"[\x00-\x1f]+", " ", str(user_name or "")).strip()
-        if uid_raw and uname_raw:
-            uname_raw = re.sub(r"[（(]\s*" + re.escape(uid_raw) + r"\s*[）)]$", "", uname_raw).strip()
-        uname = _hf_clean_val(uname_raw)
-        ts_clean = re.sub(r"[\x00-\x1f]+", " ", str(ts or datetime.now().strftime("%Y-%m-%d %H:%M:%S"))).strip()
-        who = f"{uid}（{uname}）" if uname and uname != uid else (uid or uname)
-        stamp_text = f"导出：{who} · {ts_clean}" if who else f"导出时间：{ts_clean}"
+        stamp_text = build_export_watermark_text(user_id=user_id, user_name=user_name, ts=ts)
         return _stamp_xlsx_stream_to_bytes(io.BytesIO(data), stamp_text)
     except Exception:
         return data

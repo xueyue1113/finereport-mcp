@@ -11,7 +11,7 @@
 [![FineReport](https://img.shields.io/badge/FineReport-11.5%20Open%20Platform-0EA5E9.svg)](#前置条件帆软开放平台插件)
 [![MCP](https://img.shields.io/badge/MCP-2.x%20(HTTP%20%2B%20stdio)-10B981.svg)](#mcp-与-rest-接入)
 [![OAuth](https://img.shields.io/badge/OAuth-2.1%20PKCE-6366F1.svg)](#workbuddy--cursorstreamable-http--oauth-21-pkce)
-[![Tests](https://img.shields.io/badge/offline%20tests-46%20passed-22C55E.svg)](CONTRIBUTING.md)
+[![Tests](https://img.shields.io/badge/offline%20tests-47%20passed-22C55E.svg)](CONTRIBUTING.md)
 
 `finereport-mcp` 是**基于帆软 FineReport 11.5 官方「开放平台插件（Open Platform）」构建**的企业级 **Model Context Protocol (MCP)** 服务与 AI 安全网关。它依托帆软开放平台与决策系统官方接口，将现有 FineReport 报表无侵入式开放给 AI Agent 与企业应用：无需重写报表 SQL、无需重建权限体系、无需向大模型暴露数据库账密。
 
@@ -223,7 +223,7 @@ curl -X POST http://127.0.0.1:8000/api/token/issue \
 - [架构设计说明](docs/ARCHITECTURE.md) — 模块职责、官方入口机制、大表解析、多 Worker 一致性、抗 `11300015` 防护与热更新
 - [部署与运维指南](docs/DEPLOYMENT.md) — Docker / systemd / Nginx / 内网离线部署、热更新清单 schema、备份回滚与环境变量
 - [安全模型与漏洞报告](SECURITY.md) — 加密、RBAC、Fail-Closed 503、防侧信道、安全边界与漏洞反馈流程
-- [贡献指南](CONTRIBUTING.md) — 开发环境、46 组离线单测、卫生检查与工程规范
+- [贡献指南](CONTRIBUTING.md) — 开发环境、47 组离线单测、卫生检查与工程规范
 - [更新日志](CHANGELOG.md) — `v1.0.0` 版本变更说明
 
 ---

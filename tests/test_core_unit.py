@@ -917,7 +917,8 @@ def run() -> None:
     asyncio.run(test_44_mcp_audit_origin_and_mask_tab())
     asyncio.run(test_45_round3_pool_json_cache_and_budget())
     asyncio.run(test_46_masking_and_audit_categories())
-    print("\nALL 46 OFFLINE CORE UNIT TEST GROUPS PASSED!")
+    asyncio.run(test_47_round4_p0_mask_perf())
+    print("\nALL 47 OFFLINE CORE UNIT TEST GROUPS PASSED!")
 
 
 async def test_10_three_tier_roles_and_security_migration() -> None:
@@ -5736,6 +5737,284 @@ async def test_46_masking_and_audit_categories() -> None:
         db.revoke_token(admin_tok)
 
     print("PASS: 46 脱敏增强(排除词/邮箱地址金额/内嵌打码/多级表头/沙箱预览) + 审计6场景分类筛选 全部通过")
+
+
+async def test_47_round4_p0_mask_perf() -> None:
+    """Round 4：多 Worker token/settings 实时 epoch 校验、sharedStrings 明文擦除、单遍 XLSX 流水线、工具栏导出脱敏 Fail-Closed、审计入库脱敏与复合索引、正则/流式 CSV 优化。"""
+    import sqlite3
+    import subprocess
+    import sys
+    import time
+    import zipfile
+    from finereport_mcp import fr_client, sanitizer
+    from finereport_mcp.database import GatewayDB
+
+    print("=== [47/47] Round 4 P0 Coherency, SharedStrings Scrub, Single-Pass XLSX, Toolbar Mask & Audit Redact ===")
+
+    def _build_sst_xlsx(rows: list) -> bytes:
+        import xml.etree.ElementTree as ET
+        sst_list = []
+        sst_idx = {}
+
+        def _intern(s: str) -> int:
+            if s not in sst_idx:
+                sst_idx[s] = len(sst_list)
+                sst_list.append(s)
+            return sst_idx[s]
+
+        ns = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+        ET.register_namespace("", ns)
+        ws = ET.Element(f"{{{ns}}}worksheet")
+        sd = ET.SubElement(ws, f"{{{ns}}}sheetData")
+        for r_i, row in enumerate(rows, start=1):
+            row_el = ET.SubElement(sd, f"{{{ns}}}row", {"r": str(r_i)})
+            for c_i, val in enumerate(row):
+                col = chr(ord("A") + c_i)
+                idx = _intern(str(val))
+                c_el = ET.SubElement(row_el, f"{{{ns}}}c", {"r": f"{col}{r_i}", "t": "s"})
+                v_el = ET.SubElement(c_el, f"{{{ns}}}v")
+                v_el.text = str(idx)
+        sst_root = ET.Element(f"{{{ns}}}sst", {"count": str(len(sst_list)), "uniqueCount": str(len(sst_list))})
+        for s in sst_list:
+            si = ET.SubElement(sst_root, f"{{{ns}}}si")
+            t = ET.SubElement(si, f"{{{ns}}}t")
+            t.text = s
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr(
+                "[Content_Types].xml",
+                '<?xml version="1.0" encoding="UTF-8"?>'
+                '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+                '<Default Extension="xml" ContentType="application/xml"/>'
+                '</Types>',
+            )
+            zf.writestr(
+                "xl/workbook.xml",
+                '<?xml version="1.0" encoding="UTF-8"?>'
+                f'<workbook xmlns="{ns}"><sheets><sheet name="Sheet1" sheetId="1" r:id="rId1" '
+                'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"/></sheets></workbook>',
+            )
+            zf.writestr("xl/sharedStrings.xml", ET.tostring(sst_root, encoding="utf-8", xml_declaration=True))
+            zf.writestr("xl/worksheets/sheet1.xml", ET.tostring(ws, encoding="utf-8", xml_declaration=True))
+        return buf.getvalue()
+
+    tmp_dir = tempfile.mkdtemp(prefix="fr_r4_unit_")
+    db_path = os.path.join(tmp_dir, "r4.db")
+    old_pool = os.environ.get("FR_MCP_SQLITE_POOL")
+    os.environ["FR_MCP_SQLITE_POOL"] = "1"
+    try:
+        tdb = GatewayDB(db_path=db_path)
+        tdb.save_token("frmcp_r4_cross_tok", {"user_id": "u47", "user_name": "测试47", "roles": ["user"]}, "default", 1, fr_auth_token="jwt47")
+        g_before = tdb.get_token("frmcp_r4_cross_tok")
+        assert g_before is not None and not g_before["revoked"]
+        proc_code = (
+            "from finereport_mcp.database import GatewayDB; "
+            f"d = GatewayDB(db_path={db_path!r}); "
+            "d.revoke_token('frmcp_r4_cross_tok'); "
+            "d.update_settings({'max_rows_limit': 321})"
+        )
+        res_p = subprocess.run([sys.executable, "-B", "-c", proc_code], capture_output=True, text=True, timeout=15)
+        assert res_p.returncode == 0, res_p.stderr
+        g_after = tdb.get_token("frmcp_r4_cross_tok")
+        assert g_after is not None and g_after["revoked"] is True, f"cross-process revoke not visible immediately: {g_after}"
+        assert tdb.get_settings()["max_rows_limit"] == 321, "cross-process settings update not visible immediately"
+
+        con = sqlite3.connect(db_path)
+        try:
+            idx_names = {r[1] for r in con.execute("PRAGMA index_list(unified_report_audit)").fetchall()}
+            assert "idx_audit_channel_id" in idx_names, idx_names
+            assert "idx_audit_user_id" in idx_names, idx_names
+        finally:
+            con.close()
+
+        tdb.write_audit({
+            "user_id": "u47_aud",
+            "user_name": "脱敏审计测试",
+            "channel": "MCP",
+            "action": "query",
+            "target": "门店销售表",
+            "raw_params": {
+                "store": "S001",
+                "password": "my_secret_password",
+                "api_secret": "sk-123456",
+                "access_token": "tok_abc",
+                "user_pwd": "p@ss",
+                "phone": "13812345678",
+                "note": "联系 zhangsan@corp.com 身份证 110101199001011234",
+            },
+            "detail": "排查客户 13900001111 邮箱 admin@corp.com 正常门店S001",
+            "token_prefix": "pfx47",
+        })
+        con = sqlite3.connect(db_path)
+        try:
+            row = con.execute(
+                "SELECT raw_params, detail FROM unified_report_audit WHERE user_id = ? ORDER BY id DESC LIMIT 1",
+                ("u47_aud",),
+            ).fetchone()
+        finally:
+            con.close()
+        raw_saved = json.loads(row[0])
+        detail_saved = row[1]
+        assert raw_saved["store"] == "S001", raw_saved
+        assert raw_saved["password"] == "***" and raw_saved["api_secret"] == "***", raw_saved
+        assert raw_saved["access_token"] == "***" and raw_saved["user_pwd"] == "***", raw_saved
+        assert "13812345678" not in raw_saved["phone"] and "138****5678" in raw_saved["phone"], raw_saved
+        assert "110101199001011234" not in raw_saved["note"] and "zh***@corp.com" in raw_saved["note"], raw_saved
+        assert "13900001111" not in detail_saved and "139****1111" in detail_saved, detail_saved
+        assert "admin@corp.com" not in detail_saved and "ad***@corp.com" in detail_saved, detail_saved
+        assert "正常门店S001" in detail_saved, detail_saved
+
+        dash = tdb.get_dashboard_stats()
+        assert dash["today_active_tokens"] >= 1, dash
+    finally:
+        if old_pool is None:
+            os.environ.pop("FR_MCP_SQLITE_POOL", None)
+        else:
+            os.environ["FR_MCP_SQLITE_POOL"] = old_pool
+        import shutil as _sh
+        _sh.rmtree(tmp_dir, ignore_errors=True)
+
+    rules = [
+        {"enabled": True, "name": "手机号", "keywords": ["手机号"], "mode": "phone"},
+        {"enabled": True, "name": "身份证号", "keywords": ["身份证号"], "mode": "idcard"},
+        {"enabled": True, "name": "姓名", "keywords": ["姓名"], "mode": "name"},
+    ]
+    raw_xlsx = _build_sst_xlsx([
+        ["部门", "姓名", "手机号", "身份证号"],
+        ["研发部", "张三丰", "13812345678", "110101199001011234"],
+        ["市场部", "李四", "13987654321", "310101199202022345"],
+    ])
+    with zipfile.ZipFile(io.BytesIO(raw_xlsx), "r") as zin0:
+        sst0 = zin0.read("xl/sharedStrings.xml").decode("utf-8")
+        assert "13812345678" in sst0 and "110101199001011234" in sst0 and "张三丰" in sst0
+
+    wm_text = fr_client.build_export_watermark_text("u47", "测试员", ts="2026-12-31 12:00:00")
+    out_xlsx, mc = sanitizer.transform_xlsx_bytes(
+        raw_xlsx,
+        rules=rules,
+        mask_enabled=True,
+        watermark_text=wm_text,
+        watermark_sheet_fn=fr_client._stamp_worksheet_xml,
+    )
+    assert mc == 6, mc
+    with zipfile.ZipFile(io.BytesIO(out_xlsx), "r") as zout:
+        sst_after = zout.read("xl/sharedStrings.xml").decode("utf-8")
+        ws_after = zout.read("xl/worksheets/sheet1.xml").decode("utf-8")
+    for secret in ("13812345678", "13987654321", "110101199001011234", "310101199202022345", "张三丰", "李四"):
+        assert secret not in sst_after, f"plaintext leaked in sharedStrings.xml: {secret}"
+        assert secret not in ws_after, f"plaintext leaked in sheet1.xml: {secret}"
+    assert "研发部" in sst_after and "市场部" in sst_after, "non-sensitive sharedStrings damaged"
+    assert "138****5678" in ws_after and "110101****1234" in ws_after
+    assert "<oddFooter>" in ws_after and "u47" in ws_after
+
+    zip_buf = io.BytesIO()
+    with zipfile.ZipFile(zip_buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("sub_report.xlsx", raw_xlsx)
+        zf.writestr("readme.txt", "keep me")
+    out_zip, zmc = sanitizer.transform_xlsx_bytes(
+        zip_buf.getvalue(),
+        rules=rules,
+        mask_enabled=True,
+        watermark_text=wm_text,
+        watermark_sheet_fn=fr_client._stamp_worksheet_xml,
+    )
+    assert zmc == 6, zmc
+    with zipfile.ZipFile(io.BytesIO(out_zip), "r") as zouter:
+        assert zouter.read("readme.txt") == b"keep me"
+        sub_bytes = zouter.read("sub_report.xlsx")
+    with zipfile.ZipFile(io.BytesIO(sub_bytes), "r") as zsub:
+        sub_sst = zsub.read("xl/sharedStrings.xml").decode("utf-8")
+        sub_ws = zsub.read("xl/worksheets/sheet1.xml").decode("utf-8")
+    assert "13812345678" not in sub_sst and "<oddFooter>" in sub_ws
+
+    assert sanitizer.mask_inline_text("") == ""
+    assert sanitizer.mask_inline_text("abc") == "abc"
+    assert sanitizer.mask_inline_text("普通中文门店2026") == "普通中文门店2026"
+    assert sanitizer.mask_inline_text("a@b.co") == "a***@b.co"
+    assert sanitizer.mask_inline_text("电话13812345678") == "电话138****5678"
+
+    csv_src = "\ufeff部门,手机号,备注\r\n研发部,13812345678,\"第一行\r\n第二行\"\"引号\"\"\"\r\n市场部,13900001111,正常\n".encode("utf-8")
+
+    async def _tiny_chunks(data_b: bytes):
+        for i in range(0, len(data_b), 7):
+            yield data_b[i:i + 7]
+
+    out_chunks = []
+    async for ch in sanitizer.mask_csv_chunks_stream(_tiny_chunks(csv_src), rules, True):
+        out_chunks.append(ch)
+    stream_csv = b"".join(out_chunks).decode("utf-8")
+    batch_csv, _ = sanitizer.mask_csv_text(csv_src.decode("utf-8"), rules)
+    assert stream_csv.startswith("\ufeff")
+    assert "138****5678" in stream_csv and "13812345678" not in stream_csv
+    assert "第一行\r\n第二行\"\"引号\"\"" in stream_csv, repr(stream_csv)
+    assert "139****1111" in stream_csv and "13900001111" not in stream_csv
+    assert "138****5678" in batch_csv
+
+    db = gw_main.db
+    orig_client = gw_main._proxy_client
+    orig_settings = db.get_settings()
+    tb_tok = f"frmcp_unit_tb47_{int(time.time() * 1000)}"
+    db.save_token(tb_tok, {"user_id": "u47_tb", "user_name": "工具栏47", "roles": ["user"]}, server_id="default", ttl_hours=1, fr_auth_token="fr_jwt_tb47")
+    db.update_settings({"field_mask_enabled": True, "mask_field_rules": rules})
+
+    class _FakeToolbarResp:
+        def __init__(self, content: bytes, headers: dict, status_code: int = 200):
+            self.content = content
+            self.status_code = status_code
+            self.headers = httpx.Headers(headers)
+
+    class _FakeToolbarClient:
+        def __init__(self, resp_fn):
+            self._resp_fn = resp_fn
+
+        async def request(self, method, url, headers=None, content=None):
+            return self._resp_fn(url)
+
+    try:
+        gw_main._proxy_client = _FakeToolbarClient(
+            lambda url: _FakeToolbarResp(
+                raw_xlsx,
+                {"content-type": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", "content-disposition": "attachment; filename=tb.xlsx"},
+            ) if "format=excel" in url else _FakeToolbarResp(
+                "部门,手机号\r\n研发部,13812345678\r\n".encode("utf-8"),
+                {"content-type": "text/csv; charset=utf-8", "content-disposition": "attachment; filename=tb.csv"},
+            )
+        )
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=gw_main.app), base_url="http://test") as cli:
+            r_xls = await cli.get("/webroot/decision/view/report?op=export&format=excel&viewlet=demo.cpt", headers={"Authorization": f"Bearer {tb_tok}"})
+            assert r_xls.status_code == 200, r_xls.text
+            with zipfile.ZipFile(io.BytesIO(r_xls.content), "r") as zxls:
+                tb_sst = zxls.read("xl/sharedStrings.xml").decode("utf-8")
+                tb_ws = zxls.read("xl/worksheets/sheet1.xml").decode("utf-8")
+            assert "13812345678" not in tb_sst and "138****5678" in tb_ws and "<oddFooter>" in tb_ws
+
+            r_csv = await cli.get("/webroot/decision/view/report?op=export&format=csv&viewlet=demo.cpt", headers={"Authorization": f"Bearer {tb_tok}"})
+            assert r_csv.status_code == 200, r_csv.text
+            csv_body = r_csv.content.decode("utf-8-sig")
+            assert "13812345678" not in csv_body and "138****5678" in csv_body
+
+            orig_tx = gw_main.transform_xlsx_bytes
+            orig_mc = gw_main.mask_csv_text
+            try:
+                def _boom(*a, **kw):
+                    raise RuntimeError("mock mask boom")
+
+                gw_main.transform_xlsx_bytes = _boom
+                r_xls_fail = await cli.get("/webroot/decision/view/report?op=export&format=excel&viewlet=demo.cpt", headers={"Authorization": f"Bearer {tb_tok}"})
+                assert r_xls_fail.status_code == 500, (r_xls_fail.status_code, r_xls_fail.text)
+
+                gw_main.mask_csv_text = _boom
+                r_csv_fail = await cli.get("/webroot/decision/view/report?op=export&format=csv&viewlet=demo.cpt", headers={"Authorization": f"Bearer {tb_tok}"})
+                assert r_csv_fail.status_code == 500, (r_csv_fail.status_code, r_csv_fail.text)
+            finally:
+                gw_main.transform_xlsx_bytes = orig_tx
+                gw_main.mask_csv_text = orig_mc
+    finally:
+        gw_main._proxy_client = orig_client
+        db.update_settings({"field_mask_enabled": orig_settings.get("field_mask_enabled", True), "mask_field_rules": orig_settings.get("mask_field_rules", [])})
+        db.revoke_token(tb_tok)
+
+    print("PASS: 47 Round4 P0多Worker实时一致性/sharedStrings擦除/单遍XLSX/工具栏脱敏Fail-Closed/审计脱敏与索引/正则流式CSV 全部通过")
 
 
 if __name__ == "__main__":

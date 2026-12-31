@@ -23,6 +23,8 @@ from .crypto import VIEW_TICKET_TTL_SECONDS
 from .database import set_audit_context, audit_channel_cn, audit_action_cn, audit_risk_cn, audit_report_name
 from .fr_client import (
     FRAuthError,
+    _stamp_worksheet_xml,
+    build_export_watermark_text,
     detect_fr_admin,
     login_finereport,
     stamp_export_watermark_bytes,
@@ -31,6 +33,7 @@ from .fr_client import (
 )
 from .mcp_server import create_mcp_asgi_app, mcp_server
 from .parser import datasets_to_csv_text
+from .sanitizer import mask_csv_text, transform_xlsx_bytes
 from .pipeline import (
     _get_cb_open_until,
     _run_cpu_thread,
@@ -1157,13 +1160,43 @@ async def proxy_finereport_webroot(full_path: str, request: Request):
                         pass
 
     upstream_body = upstream.content
-    if toolbar_audit is not None and toolbar_audit[1] == "fr_toolbar_export" and upstream.status_code == 200 and upstream_body.startswith(b"PK\x03\x04"):
-        try:
-            upstream_body = await _run_cpu_thread(
-                stamp_export_watermark_bytes, upstream_body, info["user_id"], info.get("user_name", "")
-            )
-        except Exception:
-            pass
+    if toolbar_audit is not None and toolbar_audit[1] == "fr_toolbar_export" and upstream.status_code == 200:
+        settings_exp = db.get_settings()
+        mask_on = bool(settings_exp.get("field_mask_enabled", True))
+        mask_rules = settings_exp.get("mask_field_rules") or []
+        do_mask = bool(mask_on and mask_rules)
+        ct_resp = (upstream.headers.get("content-type") or "").lower()
+        cd_resp = (upstream.headers.get("content-disposition") or "").lower()
+        is_csv_export = (fmt_val == "csv") or ("csv" in ct_resp) or (".csv" in cd_resp)
+        if upstream_body.startswith(b"PK\x03\x04"):
+            wm_text = build_export_watermark_text(info["user_id"], info.get("user_name", ""))
+            try:
+                upstream_body, _mc = await _run_cpu_thread(
+                    transform_xlsx_bytes,
+                    upstream_body,
+                    mask_rules if do_mask else None,
+                    do_mask,
+                    wm_text,
+                    _stamp_worksheet_xml,
+                )
+            except Exception:
+                if do_mask:
+                    return Response(
+                        content="导出文件字段脱敏处理失败，已阻断未脱敏文件下发",
+                        status_code=500,
+                        media_type="text/plain; charset=utf-8",
+                    )
+        elif is_csv_export and do_mask:
+            try:
+                txt_raw = upstream_body.decode("utf-8-sig", errors="replace")
+                txt_masked, _mc = await _run_cpu_thread(mask_csv_text, txt_raw, mask_rules)
+                upstream_body = txt_masked.encode("utf-8-sig")
+            except Exception:
+                return Response(
+                    content="导出 CSV 字段脱敏处理失败，已阻断未脱敏文件下发",
+                    status_code=500,
+                    media_type="text/plain; charset=utf-8",
+                )
 
     resp = Response(
         content=upstream_body,

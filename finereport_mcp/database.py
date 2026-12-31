@@ -640,6 +640,8 @@ class GatewayDB:
                 CREATE INDEX IF NOT EXISTS idx_audit_risk ON unified_report_audit(risk_level);
                 CREATE INDEX IF NOT EXISTS idx_audit_server ON unified_report_audit(server_id);
                 CREATE INDEX IF NOT EXISTS idx_audit_target_time ON unified_report_audit(target, event_time);
+                CREATE INDEX IF NOT EXISTS idx_audit_channel_id ON unified_report_audit(channel, id DESC);
+                CREATE INDEX IF NOT EXISTS idx_audit_user_id ON unified_report_audit(user_id, id DESC);
 
                 CREATE TABLE IF NOT EXISTS oauth_clients (
                     client_id TEXT PRIMARY KEY,
@@ -733,6 +735,14 @@ class GatewayDB:
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_audit_token "
             "ON unified_report_audit(token_prefix)"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_audit_channel_id "
+            "ON unified_report_audit(channel, id DESC)"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_audit_user_id "
+            "ON unified_report_audit(user_id, id DESC)"
         )
 
     def _ensure_security_migration(self, conn: sqlite3.Connection) -> None:
@@ -857,7 +867,11 @@ class GatewayDB:
     def _sync_epoch_cache(self, domain: str) -> None:
         key = (self.db_path, domain)
         now_mono = time.monotonic()
-        if key in _EPOCH_STATE and (now_mono - _EPOCH_STAT_LAST.get(key, 0.0)) < _EPOCH_STAT_INTERVAL:
+        if (
+            domain not in ("token", "settings")
+            and key in _EPOCH_STATE
+            and (now_mono - _EPOCH_STAT_LAST.get(key, 0.0)) < _EPOCH_STAT_INTERVAL
+        ):
             return
         try:
             st = os.stat(self._epoch_file_path(domain))
@@ -1484,8 +1498,30 @@ class GatewayDB:
         return bool(row and row["password_enc"])
 
     @staticmethod
+    def _redact_audit_value(value: Any, mask_fn: Any) -> Any:
+        if isinstance(value, dict):
+            out: Dict[str, Any] = {}
+            for k, v in value.items():
+                kl = str(k).lower()
+                if any(tok in kl for tok in ("password", "secret", "token", "pwd")):
+                    out[k] = "***"
+                else:
+                    out[k] = GatewayDB._redact_audit_value(v, mask_fn)
+            return out
+        if isinstance(value, list):
+            return [GatewayDB._redact_audit_value(x, mask_fn) for x in value]
+        if isinstance(value, tuple):
+            return [GatewayDB._redact_audit_value(x, mask_fn) for x in value]
+        if isinstance(value, str):
+            return mask_fn(value)
+        return value
+
+    @staticmethod
     def _audit_params(record: Dict[str, Any], t_prefix: str) -> tuple:
+        from .sanitizer import mask_inline_text
         now = record.get("event_time") or _now_str()
+        safe_raw = GatewayDB._redact_audit_value(record.get("raw_params", {}), mask_inline_text)
+        safe_detail = mask_inline_text(str(record.get("detail", "")))
         return (
             now,
             str(record.get("server_id", "")),
@@ -1496,14 +1532,14 @@ class GatewayDB:
             str(record.get("action", "query")),
             str(record.get("target", "")),
             str(record.get("clicked_element", "")),
-            json.dumps(record.get("raw_params", {}), ensure_ascii=False),
+            json.dumps(safe_raw, ensure_ascii=False),
             json.dumps(record.get("injected_params", {}), ensure_ascii=False),
             int(record.get("row_count", 0)),
             int(record.get("latency_ms", 0)),
             str(record.get("client_ip", "127.0.0.1")),
             str(record.get("user_agent", "")),
             str(record.get("risk_level", "NORMAL")),
-            str(record.get("detail", "")),
+            str(safe_detail),
             t_prefix,
         )
 
@@ -1631,7 +1667,8 @@ class GatewayDB:
                   COUNT(DISTINCT CASE WHEN channel IN ('WEB_VIEW','WEB_QUERY','MCP','REST') THEN user_id END) AS view_users,
                   COALESCE(SUM(CASE WHEN channel IN ('MCP','REST') THEN 1 ELSE 0 END), 0) AS mcp_calls,
                   COALESCE(SUM(CASE WHEN risk_level = 'HIGH' THEN 1 ELSE 0 END), 0) AS high_risk,
-                  COALESCE(SUM(CASE WHEN action IN ('export_excel_native_stream','export_csv_native_stream','export_excel_fvs','export','download','fr_toolbar_export') THEN 1 ELSE 0 END), 0) AS download_events
+                  COALESCE(SUM(CASE WHEN action IN ('export_excel_native_stream','export_csv_native_stream','export_excel_fvs','export','download','fr_toolbar_export') THEN 1 ELSE 0 END), 0) AS download_events,
+                  COUNT(DISTINCT CASE WHEN token_prefix <> '' THEN token_prefix END) AS active_tokens
                 FROM unified_report_audit
                 WHERE event_time >= ? AND event_time < ?
                 """,
@@ -1650,17 +1687,12 @@ class GatewayDB:
                 """,
                 (day_start, day_end),
             ).fetchall()
-            active_tokens = conn.execute(
-                "SELECT COUNT(DISTINCT token_prefix) FROM unified_report_audit "
-                "WHERE event_time >= ? AND event_time < ? AND token_prefix <> ''",
-                (day_start, day_end),
-            ).fetchone()[0]
         return {
             "today_view_users": agg["view_users"],
             "today_mcp_calls": agg["mcp_calls"],
             "today_high_risk": agg["high_risk"],
             "today_download_events": agg["download_events"],
-            "today_active_tokens": active_tokens,
+            "today_active_tokens": agg["active_tokens"],
             "today_by_channel": [dict(r) for r in by_channel],
         }
 

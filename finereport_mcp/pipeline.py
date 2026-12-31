@@ -22,6 +22,8 @@ from .database import AuditUnavailableError, GatewayDB, get_audit_context, mcp_r
 from .fr_client import (
     FRAuthExpiredError,
     FRClientError,
+    _stamp_worksheet_xml,
+    build_export_watermark_text,
     decode_fr_jwt_claims,
     export_report_excel_bytes,
     fetch_user_reports,
@@ -38,7 +40,14 @@ from .analytics import (
     get_sensitive_columns,
 )
 from .parser import datasets_to_csv_text, datasets_to_xlsx_bytes
-from .sanitizer import mask_csv_chunks_stream, mask_csv_text, mask_rows_by_rules, mask_xlsx_bytes, rows_to_markdown
+from .sanitizer import (
+    mask_csv_chunks_stream,
+    mask_csv_text,
+    mask_rows_by_rules,
+    mask_xlsx_bytes,
+    rows_to_markdown,
+    transform_xlsx_bytes,
+)
 
 
 db = GatewayDB()
@@ -330,18 +339,25 @@ async def _consume_export_stream_capped(
     except Exception:
         _st = {}
     rules = _st.get("mask_field_rules") or []
-    if _st.get("field_mask_enabled", True) and rules:
-        if fmt_norm == "excel":
-            try:
-                data, _mc = await _run_cpu_thread(mask_xlsx_bytes, data, rules)
-            except Exception as exc:
-                raise HTTPException(status_code=500, detail="预生成导出字段脱敏失败，已放弃缓存") from exc
-        else:
-            txt = data.decode("utf-8-sig", errors="replace")
-            txt_m, _mc = await _run_cpu_thread(mask_csv_text, txt, rules)
-            data = txt_m.encode("utf-8-sig")
+    mask_on = bool(_st.get("field_mask_enabled", True) and rules)
     if fmt_norm == "excel":
-        data = await _run_cpu_thread(stamp_export_watermark_bytes, data, user_id, user_name)
+        wm_text = build_export_watermark_text(user_id, user_name)
+        try:
+            data, _mc = await _run_cpu_thread(
+                transform_xlsx_bytes,
+                data,
+                rules if mask_on else None,
+                mask_on,
+                wm_text,
+                _stamp_worksheet_xml,
+            )
+        except Exception as exc:
+            if mask_on:
+                raise HTTPException(status_code=500, detail="预生成导出字段脱敏失败，已放弃缓存") from exc
+    elif mask_on:
+        txt = data.decode("utf-8-sig", errors="replace")
+        txt_m, _mc = await _run_cpu_thread(mask_csv_text, txt, rules)
+        data = txt_m.encode("utf-8-sig")
     return data
 
 
@@ -3783,18 +3799,28 @@ async def prepare_export_excel_stream_secure(
             spool.seek(0)
             raw_b = spool.read()
             mask_cells = 0
-            if mask_export_on and mask_rules:
-                _t_mask0 = time.time()
-                try:
-                    raw_b, mask_cells = await _run_cpu_thread(mask_xlsx_bytes, raw_b, mask_rules)
-                except Exception as exc:
-                    raise HTTPException(status_code=500, detail=f"导出文件字段脱敏处理失败，已阻断未脱敏文件下发（{type(exc).__name__}）") from exc
-                stage_timings["mask_ms"] = int((time.time() - _t_mask0) * 1000)
-            stage_timings["mask_cells"] = mask_cells
-            _t_stamp0 = time.time()
-            stamped = await _run_cpu_thread(stamp_export_watermark_bytes, raw_b, user_id, user_name)
+            do_mask = bool(mask_export_on and mask_rules)
+            wm_text = build_export_watermark_text(user_id, user_name)
+            _t_proc0 = time.time()
             try:
-                stage_timings["stamp_ms"] = int((time.time() - _t_stamp0) * 1000)
+                stamped, mask_cells = await _run_cpu_thread(
+                    transform_xlsx_bytes,
+                    raw_b,
+                    mask_rules if do_mask else None,
+                    do_mask,
+                    wm_text,
+                    _stamp_worksheet_xml,
+                )
+            except Exception as exc:
+                if do_mask:
+                    raise HTTPException(status_code=500, detail=f"导出文件字段脱敏处理失败，已阻断未脱敏文件下发（{type(exc).__name__}）") from exc
+                stamped = raw_b
+            _proc_ms = int((time.time() - _t_proc0) * 1000)
+            if do_mask:
+                stage_timings["mask_ms"] = _proc_ms
+            stage_timings["mask_cells"] = mask_cells
+            try:
+                stage_timings["stamp_ms"] = _proc_ms
                 if len(stamped) <= _EXPORT_RESULT_CACHE_MAX_BYTES:
                     _export_cache_put(cache_key, filename, media_type, stamped)
                 mc_note = f"，字段脱敏 {mask_cells} 格" if mask_export_on and mask_rules else ""
