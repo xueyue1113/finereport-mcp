@@ -91,8 +91,6 @@ _AUDIT_INSERT_SQL = """
 
 
 _EPOCH_STATE: Dict[Tuple[str, str], Tuple[int, int]] = {}
-_EPOCH_STAT_LAST: Dict[Tuple[str, str], float] = {}
-_EPOCH_STAT_INTERVAL = 0.15
 _TLS_SQLITE = threading.local()
 
 
@@ -828,7 +826,6 @@ class GatewayDB:
         return os.path.join(d, f"{domain}.epoch")
 
     def _clear_local_cache_domain(self, domain: str) -> None:
-        _EPOCH_STAT_LAST.pop((self.db_path, domain), None)
         if domain == "settings":
             _SETTINGS_CACHE.pop(self.db_path, None)
         elif domain == "token":
@@ -849,7 +846,6 @@ class GatewayDB:
                     _SESSION_INFO_CACHE.pop(k, None)
 
     def _bump_cache_epoch(self, domain: str) -> None:
-        _EPOCH_STAT_LAST.pop((self.db_path, domain), None)
         try:
             target = self._epoch_file_path(domain)
             os.makedirs(os.path.dirname(target), exist_ok=True)
@@ -859,26 +855,17 @@ class GatewayDB:
             os.replace(tmp, target)
             st = os.stat(target)
             _EPOCH_STATE[(self.db_path, domain)] = (st.st_mtime_ns, st.st_ino)
-            _EPOCH_STAT_LAST.pop((self.db_path, domain), None)
         except OSError:
 
             pass
 
     def _sync_epoch_cache(self, domain: str) -> None:
         key = (self.db_path, domain)
-        now_mono = time.monotonic()
-        if (
-            domain not in ("token", "settings")
-            and key in _EPOCH_STATE
-            and (now_mono - _EPOCH_STAT_LAST.get(key, 0.0)) < _EPOCH_STAT_INTERVAL
-        ):
-            return
         try:
             st = os.stat(self._epoch_file_path(domain))
             sig = (st.st_mtime_ns, st.st_ino)
         except OSError:
             sig = (0, 0)
-        _EPOCH_STAT_LAST[key] = now_mono
         prev = _EPOCH_STATE.get(key)
         if prev is None:
             _EPOCH_STATE[key] = sig
