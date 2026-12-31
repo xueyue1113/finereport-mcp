@@ -7,6 +7,7 @@ import zipfile
 from typing import Any, AsyncIterator, Callable, Dict, List, Optional, Tuple
 
 
+_CSV_MAX_RECORD_BUFFER = 16 * 1024 * 1024
 _CN_MOBILE_RE = re.compile(r"(?<!\d)(1[3-9]\d{9})(?!\d)")
 _CN_IDCARD_RE = re.compile(r"(?<!\d)(\d{17}[\dXx])(?!\d)")
 _EMAIL_INLINE_RE = re.compile(r"(?<![A-Za-z0-9._%+-])([A-Za-z0-9._%+-]{1,32})@([A-Za-z0-9.-]+\.[A-Za-z]{2,12})(?![A-Za-z0-9.-])")
@@ -479,6 +480,9 @@ def transform_xlsx_bytes(
         names = set(zin.namelist())
         is_workbook = "xl/workbook.xml" in names or any(_WS_XML_NAME_RE.match(n) for n in names)
         if not is_workbook:
+            has_xlsx_entry = any(n.lower().endswith(".xlsx") and not n.startswith("__MACOSX/") for n in zin.namelist())
+            if do_mask and not has_xlsx_entry:
+                raise ValueError("导出压缩包内未发现可脱敏的 .xlsx 表格文件，已按 Fail-Closed 阻断")
             total_zip_masked = 0
             modified_any = False
             out = io.BytesIO()
@@ -495,7 +499,7 @@ def transform_xlsx_bytes(
                             watermark_sheet_fn=watermark_sheet_fn,
                         )
                         total_zip_masked += sub_cnt
-                        if sub_out is not sub_in and sub_out != sub_in:
+                        if sub_out is not sub_in:
                             modified_any = True
                         fresh = zipfile.ZipInfo(name, date_time=info.date_time)
                         fresh.compress_type = zipfile.ZIP_DEFLATED
@@ -517,6 +521,7 @@ def transform_xlsx_bytes(
             sroot = ET.fromstring(sst_raw)
             for si in sroot.findall(f"{{{_XLSX_NS}}}si"):
                 sst.append("".join(t.text or "" for t in si.iter(f"{{{_XLSX_NS}}}t")))
+            del sroot
 
         ws_blobs: Dict[str, bytes] = {}
         replaced_sst_all: Dict[int, str] = {}
@@ -542,6 +547,7 @@ def transform_xlsx_bytes(
                     pass
             if payload is not raw_ws:
                 ws_blobs[name] = payload
+        del sst
 
         scrub_map = (
             {idx: txt for idx, txt in replaced_sst_all.items() if idx not in kept_sst_all}
@@ -551,6 +557,7 @@ def transform_xlsx_bytes(
         if total_masked == 0 and not scrub_map and not ws_blobs:
             return data, 0
         sst_out = _scrub_shared_strings_xml(sst_raw, scrub_map) if (scrub_map and sst_raw is not None) else None
+        del sst_raw
         out = io.BytesIO()
         with zipfile.ZipFile(out, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=1) as zout:
             for info in zin.infolist():
@@ -629,15 +636,19 @@ async def mask_csv_chunks_stream(
     buf = bytearray()
     bom_bytes = b""
     started = False
+    in_q = False
+    scan_pos = 0
 
     def _emit_line(seg: bytes, eol: bytes) -> bytes:
         nonlocal col_map, passthrough
         if col_map is None:
-            try:
-                hdr = next(csv.reader(io.StringIO(seg.decode("utf-8-sig", errors="replace"), newline="")))
-            except Exception:
+            if b"\x00" in seg:
                 passthrough = True
                 return seg + eol
+            try:
+                hdr = next(csv.reader(io.StringIO(seg.decode("utf-8-sig", errors="replace"), newline="")))
+            except Exception as exc:
+                raise RuntimeError("CSV 表头解析失败，已按 Fail-Closed 终止导出，拒绝下发未脱敏原文") from exc
             col_map = {}
             for idx, nm in enumerate(hdr):
                 rule = match_rule_for_field(nm, norm_rules)
@@ -651,8 +662,8 @@ async def mask_csv_chunks_stream(
             return seg + eol
         try:
             row = next(csv.reader(io.StringIO(seg.decode("utf-8", errors="replace"), newline="")))
-        except Exception:
-            return seg + eol
+        except Exception as exc:
+            raise RuntimeError("CSV 数据行解析失败，已按 Fail-Closed 终止导出，拒绝下发未脱敏原文") from exc
         nr = list(row)
         for idx, rule in col_map.items():
             if idx < len(nr) and nr[idx] != "":
@@ -660,44 +671,50 @@ async def mask_csv_chunks_stream(
         return _csv_row_line(nr).encode("utf-8") + eol
 
     def _drain(final: bool = False):
-        nonlocal started
+        nonlocal started, in_q, scan_pos
         out = []
         n = len(buf)
         consumed = 0
-        in_q = False
-        scan_pos = 0
-        while consumed < n:
-            nl_idx = buf.find(b"\n", scan_pos)
-            if nl_idx < 0:
-                break
-            q_idx = buf.find(b'"', scan_pos, nl_idx)
-            if q_idx < 0 and not in_q:
-                seg = bytes(buf[consumed:nl_idx])
-                consumed = nl_idx + 1
-                scan_pos = consumed
-                if seg.endswith(b"\r"):
-                    seg = seg[:-1]
-                    eol = b"\r\n"
-                else:
-                    eol = b"\n"
-                prefix = bom_bytes if not started else b""
-                started = True
-                out.append(prefix + _emit_line(seg, eol))
-                continue
-            pos = q_idx if (q_idx >= 0 and not in_q) else scan_pos
+        while True:
+            if not in_q:
+                nl_idx = buf.find(b"\n", scan_pos)
+                if nl_idx < 0:
+                    break
+                q_idx = buf.find(b'"', scan_pos, nl_idx)
+                if q_idx < 0:
+                    seg = bytes(buf[consumed:nl_idx])
+                    consumed = nl_idx + 1
+                    scan_pos = consumed
+                    if seg.endswith(b"\r"):
+                        seg = seg[:-1]
+                        eol = b"\r\n"
+                    else:
+                        eol = b"\n"
+                    prefix = bom_bytes if not started else b""
+                    started = True
+                    out.append(prefix + _emit_line(seg, eol))
+                    continue
+                pos = q_idx
+            else:
+                pos = scan_pos
             end_idx = -1
             while pos < n:
                 ch_b = buf[pos]
                 if ch_b == 0x22:
-                    if in_q and pos + 1 < n and buf[pos + 1] == 0x22:
-                        pos += 2
-                        continue
+                    if in_q:
+                        if pos + 1 < n:
+                            if buf[pos + 1] == 0x22:
+                                pos += 2
+                                continue
+                        else:
+                            break
                     in_q = not in_q
                 elif ch_b == 0x0A and not in_q:
                     end_idx = pos
                     break
                 pos += 1
             if end_idx < 0:
+                scan_pos = pos
                 break
             in_q = False
             seg = bytes(buf[consumed:end_idx])
@@ -713,9 +730,12 @@ async def mask_csv_chunks_stream(
             out.append(prefix + _emit_line(seg, eol))
         if consumed:
             del buf[:consumed]
+            scan_pos -= consumed
         if final and buf:
             seg = bytes(buf)
             buf.clear()
+            scan_pos = 0
+            in_q = False
             if seg.endswith(b"\r"):
                 seg = seg[:-1]
             prefix = bom_bytes if not started else b""
@@ -723,19 +743,30 @@ async def mask_csv_chunks_stream(
             out.append(prefix + _emit_line(seg, b""))
         return out
 
-    first = True
+    bom_checked = False
+    try:
+        csv.field_size_limit(_CSV_MAX_RECORD_BUFFER)
+    except OverflowError:
+        pass
     async for chunk in chunks:
         if not chunk:
             continue
-        if first:
-            first = False
-            if chunk.startswith(b"\xef\xbb\xbf"):
-                bom_bytes = b"\xef\xbb\xbf"
-                chunk = chunk[3:]
         buf.extend(chunk)
+        if not bom_checked:
+            if len(buf) < 3:
+                continue
+            if bytes(buf[:3]) == b"\xef\xbb\xbf":
+                bom_bytes = b"\xef\xbb\xbf"
+                del buf[:3]
+            bom_checked = True
         for b_out in _drain(False):
             if b_out:
                 yield b_out
+        if len(buf) > _CSV_MAX_RECORD_BUFFER:
+            raise RuntimeError("CSV 单条记录超过 16MB 流式缓冲上限，已按 Fail-Closed 终止导出，拒绝下发未脱敏原文")
+    if not bom_checked and bytes(buf[:3]) == b"\xef\xbb\xbf":
+        bom_bytes = b"\xef\xbb\xbf"
+        del buf[:3]
     for b_out in _drain(True):
         if b_out:
             yield b_out

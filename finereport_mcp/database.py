@@ -2,7 +2,9 @@ import contextlib
 import copy
 import contextvars
 import json
+import math
 import os
+import re
 import sqlite3
 import threading
 import time
@@ -37,11 +39,28 @@ _SETTINGS_NUMERIC_RULES: Dict[str, Tuple[float, float, bool]] = {
     "max_ai_parse_mb": (1, 500, False),
     "visible_watermark_opacity": (0.0, 1.0, True),
     "upstream_cb_open_until": (0.0, 4102444800.0, True),
+    "alert_high_freq_per_5min": (1, 100000, False),
+    "alert_daily_export_rows": (1, 1000000000, False),
+    "alert_login_fail_threshold": (1, 100000, False),
+    "fr_session_reuse_ttl_seconds": (60, 3600, False),
+    "view_ticket_ttl_minutes": (30, 1440, False),
+    "audit_retention_days": (0, 3650, False),
 }
+
+_SETTINGS_BOOL_RULES = frozenset({
+    "sync_fr_admin", "shared_cache_enabled", "field_mask_enabled", "fail_closed_enabled",
+    "audit_queue_healthy", "visible_watermark_enabled", "proxy_query_audit_enabled",
+    "client_behavior_audit_enabled", "export_prefetch_enabled",
+    "param_probe_fail_closed_enabled", "update_allow_http",
+})
 
 
 class AuditUnavailableError(RuntimeError):
     """Raised when audit storage is unavailable, full, or timed out; inherits RuntimeError for legacy handlers."""
+
+
+class SettingsVersionConflictError(RuntimeError):
+    pass
 
 
 def _default_mask_rules() -> List[Dict[str, Any]]:
@@ -54,17 +73,49 @@ def _validate_settings_patch(patch: Dict[str, Any]) -> Dict[str, Any]:
     for k, v in patch.items():
         if k == "mask_field_rules":
             from .sanitizer import normalize_mask_rules
-            clean[k] = normalize_mask_rules(v)
-        elif k == "field_mask_enabled":
-            clean[k] = bool(v)
+            if not isinstance(v, list):
+                raise ValueError(f"mask_field_rules 必须是规则数组，当前类型: {type(v).__name__}")
+            norm = normalize_mask_rules(v)
+            if v and not norm:
+                raise ValueError("mask_field_rules 未包含有效规则（每条规则至少配置一个字段关键字）")
+            clean[k] = norm
+        elif k in _SETTINGS_BOOL_RULES:
+            if not isinstance(v, bool):
+                raise ValueError(f"配置项 {k} 必须是布尔值 true/false，当前值: {v!r}")
+            clean[k] = v
         elif k in _SETTINGS_NUMERIC_RULES:
             lo, hi, allow_float = _SETTINGS_NUMERIC_RULES[k]
             if isinstance(v, bool) or not isinstance(v, (int, float)):
                 raise ValueError(f"配置项 {k} 必须是数字，当前值: {v!r}")
             fv = float(v)
+            if not math.isfinite(fv):
+                raise ValueError(f"配置项 {k} 不能为 NaN 或无穷值")
             if fv < lo or fv > hi:
                 raise ValueError(f"配置项 {k} 超出允许范围 [{lo}, {hi}]，当前值: {v}")
+            if not allow_float and not fv.is_integer():
+                raise ValueError(f"配置项 {k} 必须为整数，当前值: {v}")
             clean[k] = fv if allow_float else int(fv)
+        elif k == "alert_work_hours":
+            if not isinstance(v, (list, tuple)) or len(v) != 2 or any(isinstance(x, bool) or not isinstance(x, (int, float)) or not 0 <= x <= 24 for x in v):
+                raise ValueError("alert_work_hours 必须是 [0~24, 0~24] 两个整数小时")
+            clean[k] = [int(v[0]), int(v[1])]
+        elif k == "oauth_allowed_redirect_origins":
+            if not isinstance(v, list) or len(v) > 50:
+                raise ValueError("oauth_allowed_redirect_origins 必须是不超过 50 项的来源字符串数组")
+            from urllib.parse import urlsplit
+            norm_list: List[str] = []
+            for item in v:
+                s = str(item or "").strip().rstrip("/")
+                sp = urlsplit(s)
+                host = (sp.hostname or "").lower()
+                if sp.scheme not in ("http", "https") or not sp.netloc or sp.path not in ("", "/") or sp.query or sp.fragment:
+                    raise ValueError(f"OAuth 回调来源格式错误（需形如 https://example.com 的纯 origin）: {s!r}")
+                if sp.scheme == "http" and host not in ("127.0.0.1", "localhost"):
+                    raise ValueError(f"非本机 OAuth 回调来源必须使用 https: {s!r}")
+                origin = f"{sp.scheme}://{sp.netloc.lower()}"
+                if origin not in norm_list:
+                    norm_list.append(origin)
+            clean[k] = norm_list
         else:
             clean[k] = v
     return clean
@@ -117,7 +168,7 @@ def _copy_settings_fast(d: Dict[str, Any]) -> Dict[str, Any]:
     for k, v in out.items():
         if isinstance(v, list):
             if k == "mask_field_rules":
-                out[k] = [dict(x) if isinstance(x, dict) else x for x in v]
+                out[k] = copy.deepcopy(v)
             else:
                 out[k] = list(v)
     return out
@@ -248,28 +299,45 @@ def audit_risk_cn(code: Any) -> str:
     return AUDIT_RISK_CN.get(s, "正常")
 
 
+_AUDIT_SOURCE_LABELS = frozenset({
+    "portal", "iframe", "browser", "copy_button", "toolbar", "export_button", "unknown",
+})
+
+
 def _enrich_audit_row(row: Any) -> Dict[str, Any]:
     d = dict(row)
     d["action_label"] = audit_action_cn(d.get("action"))
     d["channel_label"] = audit_channel_cn(d.get("channel"))
     d["risk_label"] = audit_risk_cn(d.get("risk_level"))
-    d["report_name"] = audit_report_name(d)
+    report_name = audit_report_name(d)
+    d["report_name"] = report_name
+    t = str(d.get("target") or "").strip()
+    if t and report_name == f"报表({t[:8]}…)":
+        d["report_filter"] = t
+    elif report_name and report_name != "—":
+        d["report_filter"] = report_name
+    else:
+        d["report_filter"] = t
     return d
 
 
 def audit_report_name(rec: Dict[str, Any]) -> str:
     """从 clicked_element / detail 提取可读报表名，避免只给一串 entry_id UUID。"""
     ce = str(rec.get("clicked_element") or "").strip()
-    if ce and ":" in ce:
-        tail = ce.rsplit(":", 1)[-1].strip()
-        if tail and tail not in ("analyze", "query", "export"):
-            return tail
-    elif ce and ce != "portal":
-        return ce
+    if ce.lower() not in _AUDIT_SOURCE_LABELS:
+        if ce and ":" in ce:
+            tail = ce.rsplit(":", 1)[-1].strip()
+            if tail and tail not in ("analyze", "query", "export") and tail.lower() not in _AUDIT_SOURCE_LABELS:
+                return tail
+        elif ce:
+            return ce
     import re as _re
-    m = _re.search(r"【([^】]+)】", str(rec.get("detail") or ""))
-    if m:
-        return m.group(1)
+    detail = str(rec.get("detail") or "")
+    m = _re.search(r"【([^】]+)】", detail)
+    if not m:
+        m = _re.search(r"\[\s*([^\[\]]{1,120})\s*\]", detail)
+    if m and m.group(1).strip():
+        return m.group(1).strip()
     t = str(rec.get("target") or "").strip()
     if len(t) == 36 and t.count("-") == 4:
         return f"报表({t[:8]}…)"
@@ -277,7 +345,24 @@ def audit_report_name(rec: Dict[str, Any]) -> str:
 
 
 def _norm_audit_time(s: str, is_end: bool = False) -> str:
-    v = str(s or "").strip().replace("T", " ")
+    raw = str(s or "").strip()
+    m = re.search(r"([+-]\d{2}:?\d{2}|Z|z)$", raw[10:])
+    if m:
+        try:
+            tail = raw[10:]
+            base = tail[:m.start()]
+            tstr = base.lstrip("T ")
+            iso_base = raw[:10] + base
+            if is_end and tstr.count(":") == 1:
+                iso_base += ":59"
+            tz_suffix = m.group(1)
+            if tz_suffix in ("Z", "z"):
+                tz_suffix = "+00:00"
+            dt = datetime.fromisoformat(iso_base + tz_suffix)
+            return dt.astimezone().replace(tzinfo=None).strftime("%Y-%m-%d %H:%M:%S")
+        except Exception:
+            pass
+    v = raw.replace("T", " ")
     if len(v) == 16 and v[4] == "-" and v[10] == " ":
         v += ":59" if is_end else ":00"
     elif len(v) == 10 and v[4] == "-":
@@ -367,9 +452,14 @@ def _build_audit_where(
         sql += " AND (user_id LIKE ? OR user_name LIKE ?)"
         args.extend([ukw, ukw])
     if report:
-        rkw = f"%{report}%"
-        sql += " AND (clicked_element LIKE ? OR detail LIKE ? OR target LIKE ?)"
-        args.extend([rkw, rkw, rkw])
+        report_str = str(report).strip()
+        if len(report_str) == 36 and report_str.count("-") == 4:
+            sql += " AND target = ?"
+            args.append(report_str)
+        else:
+            rkw = f"%{report_str}%"
+            sql += " AND (clicked_element LIKE ? OR detail LIKE ? OR target LIKE ?)"
+            args.extend([rkw, rkw, rkw])
     if keyword:
         sql += (
             " AND (user_id LIKE ? OR user_name LIKE ? OR target LIKE ? OR client_ip LIKE ? "
@@ -384,7 +474,7 @@ def _build_audit_where(
         sql += " AND event_time <= ?"
         args.append(_norm_audit_time(time_to, True))
     if int(min_latency_ms or 0) > 0:
-        sql += " AND latency_ms >= ?"
+        sql += " AND latency_ms >= ? AND COALESCE(action,'') != 'report_dwell'"
         args.append(int(min_latency_ms))
 
     st = str(result_status or "")
@@ -469,11 +559,18 @@ class GatewayDB:
             "export_timeout_seconds": 240,
             "max_concurrent_exports": 12,
             "max_ai_parse_mb": 50,
+            "export_prefetch_enabled": True,
+            "fr_session_reuse_ttl_seconds": 600,
+            "view_ticket_ttl_minutes": 120,
+            "param_probe_fail_closed_enabled": True,
+            "oauth_allowed_redirect_origins": [],
+            "update_allow_http": False,
 
             "alert_work_hours": [9, 19],
             "alert_high_freq_per_5min": 30,
             "alert_daily_export_rows": 200000,
             "alert_login_fail_threshold": 5,
+            "audit_retention_days": 90,
         }
         self._init_db()
 
@@ -584,6 +681,7 @@ class GatewayDB:
                     payload BLOB NOT NULL
                 );
                 CREATE INDEX IF NOT EXISTS idx_shared_qcache_exp ON shared_query_cache(expires_at);
+                CREATE INDEX IF NOT EXISTS idx_shared_qcache_ts ON shared_query_cache(ts);
 
                 CREATE TABLE IF NOT EXISTS mcp_tokens (
                     token_hash TEXT PRIMARY KEY,
@@ -669,7 +767,10 @@ class GatewayDB:
                     user_json TEXT NOT NULL,
                     fr_token_enc TEXT NOT NULL,
                     expires_at TEXT NOT NULL,
-                    revoked INTEGER NOT NULL DEFAULT 0
+                    revoked INTEGER NOT NULL DEFAULT 0,
+                    src_token_hash TEXT NOT NULL DEFAULT '',
+                    chain_id TEXT NOT NULL DEFAULT '',
+                    revoked_ts REAL NOT NULL DEFAULT 0
                 );
 
                 CREATE TABLE IF NOT EXISTS runtime_guard_state (
@@ -681,6 +782,7 @@ class GatewayDB:
             )
             self._ensure_audit_columns(conn)
             self._ensure_security_migration(conn)
+            self._ensure_oauth_refresh_columns(conn)
 
             for k, v in self.default_settings.items():
                 conn.execute(
@@ -741,6 +843,41 @@ class GatewayDB:
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_audit_user_id "
             "ON unified_report_audit(user_id, id DESC)"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_audit_action_id "
+            "ON unified_report_audit(action, id DESC)"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_audit_risk_id "
+            "ON unified_report_audit(risk_level, id DESC)"
+        )
+
+    def _ensure_oauth_refresh_columns(self, conn: sqlite3.Connection) -> None:
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(oauth_refresh)")}
+        if "src_token_hash" not in cols:
+            try:
+                conn.execute("ALTER TABLE oauth_refresh ADD COLUMN src_token_hash TEXT NOT NULL DEFAULT ''")
+            except sqlite3.OperationalError as exc:
+                if "duplicate column name" not in str(exc).lower():
+                    raise
+        if "chain_id" not in cols:
+            try:
+                conn.execute("ALTER TABLE oauth_refresh ADD COLUMN chain_id TEXT NOT NULL DEFAULT ''")
+            except sqlite3.OperationalError as exc:
+                if "duplicate column name" not in str(exc).lower():
+                    raise
+        if "revoked_ts" not in cols:
+            try:
+                conn.execute("ALTER TABLE oauth_refresh ADD COLUMN revoked_ts REAL NOT NULL DEFAULT 0")
+            except sqlite3.OperationalError as exc:
+                if "duplicate column name" not in str(exc).lower():
+                    raise
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_oauth_refresh_src ON oauth_refresh(src_token_hash, revoked)"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_oauth_refresh_chain ON oauth_refresh(chain_id, revoked)"
         )
 
     def _ensure_security_migration(self, conn: sqlite3.Connection) -> None:
@@ -1062,6 +1199,8 @@ class GatewayDB:
             rows = conn.execute("SELECT key, value FROM system_settings").fetchall()
         res = dict(self.default_settings)
         for r in rows:
+            if r["key"] == "_settings_version":
+                continue
             try:
                 res[r["key"]] = json.loads(r["value"])
             except Exception:
@@ -1099,9 +1238,43 @@ class GatewayDB:
         with _lock, self._conn() as conn:
             conn.execute("DELETE FROM shared_query_cache")
 
-    def update_settings(self, patch: Dict[str, Any]) -> Dict[str, Any]:
+    def get_settings_version(self) -> int:
+        with self._conn() as conn:
+            row = conn.execute(
+                "SELECT value FROM system_settings WHERE key = '_settings_version'"
+            ).fetchone()
+        if not row:
+            return 0
+        try:
+            return int(json.loads(row["value"]))
+        except Exception:
+            try:
+                return int(row["value"])
+            except Exception:
+                return 0
+
+    def update_settings(self, patch: Dict[str, Any], expected_version: Optional[int] = None) -> Dict[str, Any]:
         clean_patch = _validate_settings_patch(patch)
         with _lock, self._conn() as conn:
+            if conn.in_transaction:
+                conn.commit()
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT value FROM system_settings WHERE key = '_settings_version'"
+            ).fetchone()
+            cur_ver = 0
+            if row:
+                try:
+                    cur_ver = int(json.loads(row["value"]))
+                except Exception:
+                    try:
+                        cur_ver = int(row["value"])
+                    except Exception:
+                        cur_ver = 0
+            if expected_version is not None and int(expected_version) != cur_ver:
+                raise SettingsVersionConflictError(
+                    f"settings version conflict: expected {expected_version}, current {cur_ver}"
+                )
             for k, v in clean_patch.items():
                 if k in self.default_settings:
                     conn.execute(
@@ -1111,9 +1284,55 @@ class GatewayDB:
             conn.execute(
                 "DELETE FROM system_settings WHERE key IN ('auto_mask_enabled', 'export_mask_enabled', 'mask_rules_for_ai', 'custom_mask_keywords')"
             )
+            conn.execute(
+                "INSERT OR REPLACE INTO system_settings(key, value) VALUES ('_settings_version', ?)",
+                (json.dumps(cur_ver + 1),),
+            )
         _SETTINGS_CACHE.pop(self.db_path, None)
         self._bump_cache_epoch("settings")
         return self.get_settings()
+
+    def cleanup_old_audit_logs(
+        self,
+        retention_days: Optional[int] = None,
+        batch_size: int = 2000,
+        max_delete: int = 100000,
+    ) -> int:
+        if retention_days is None:
+            try:
+                retention_days = self.get_settings().get("audit_retention_days", 90)
+            except Exception:
+                retention_days = 90
+        try:
+            days = int(retention_days)
+        except Exception:
+            return 0
+        if days <= 0:
+            return 0
+        try:
+            bs = int(batch_size)
+        except Exception:
+            return 0
+        if bs <= 0 or int(max_delete) <= 0:
+            return 0
+        max_del = int(max_delete)
+        cutoff = (datetime.now() - timedelta(days=days)).strftime("%Y-%m-%d %H:%M:%S")
+        total = 0
+        while total < max_del:
+            limit = min(bs, max_del - total)
+            with _lock, self._conn() as conn:
+                cur = conn.execute(
+                    "DELETE FROM unified_report_audit WHERE id IN (SELECT id FROM unified_report_audit WHERE event_time < ? ORDER BY id ASC LIMIT ?)",
+                    (cutoff, limit),
+                )
+                deleted = cur.rowcount
+            if deleted <= 0:
+                break
+            total += int(deleted)
+            if deleted < limit:
+                break
+            time.sleep(0.01)
+        return int(total)
 
     def _invalidate_token_cache(self, token_hash: str = "", broadcast: bool = True) -> None:
         if token_hash:
@@ -1170,6 +1389,8 @@ class GatewayDB:
                 ),
             )
         self._invalidate_token_cache(t_hash)
+        if fr_auth_token:
+            self.clear_token_reauth_required(t_hash)
         return {
             "token_prefix": t_prefix,
             "server_id": server_id,
@@ -1383,6 +1604,11 @@ class GatewayDB:
                 )
                 conn.commit()
         except Exception:
+            try:
+                if "conn" in locals():
+                    conn.rollback()
+            except Exception:
+                pass
             return None
         return None
 
@@ -1398,6 +1624,72 @@ class GatewayDB:
             affected = cur.rowcount > 0
         self._invalidate_token_cache(t_hash)
         return affected
+
+    def revoke_token_by_hash(self, token_hash: str) -> bool:
+        th = str(token_hash or "").strip()
+        if not th:
+            return False
+        with _lock, self._conn() as conn:
+            cur = conn.execute(
+                "UPDATE mcp_tokens SET revoked = 1 WHERE token_hash = ? AND revoked = 0",
+                (th,),
+            )
+            affected = cur.rowcount > 0
+        self._invalidate_token_cache(th)
+        return affected
+
+    def revoke_refresh_tokens_for_access(self, access_token_hash: str) -> int:
+        th = str(access_token_hash or "").strip()
+        if not th:
+            return 0
+        with _lock, self._conn() as conn:
+            cur = conn.execute(
+                "UPDATE oauth_refresh SET revoked = 1 WHERE src_token_hash = ? AND revoked = 0",
+                (th,),
+            )
+            n_rows = cur.rowcount
+        return n_rows
+
+    def revoke_oauth_chain(self, chain_id: str, fallback_src_hash: str = "") -> int:
+        cid = str(chain_id or "").strip()
+        fb = str(fallback_src_hash or "").strip()
+        if not cid and not fb:
+            return 0
+        conds = []
+        params: List[Any] = []
+        if cid:
+            conds.append("chain_id = ?")
+            params.append(cid)
+        if fb:
+            conds.append("((chain_id = '' OR chain_id IS NULL) AND src_token_hash = ?)")
+            params.append(fb)
+        now_ts = time.time()
+        src_hashes = {fb} if fb else set()
+        n_rows = 0
+        with _lock, self._conn() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            rows = conn.execute(
+                "SELECT token_hash, src_token_hash FROM oauth_refresh WHERE revoked = 0 AND (" + " OR ".join(conds) + ")",
+                tuple(params),
+            ).fetchall()
+            for r in rows:
+                cur = conn.execute(
+                    "UPDATE oauth_refresh SET revoked = 1, revoked_ts = ? WHERE token_hash = ? AND revoked = 0",
+                    (now_ts, str(r["token_hash"])),
+                )
+                if cur.rowcount:
+                    n_rows += int(cur.rowcount)
+                s = str(r["src_token_hash"] or "").strip()
+                if s:
+                    src_hashes.add(s)
+            for s in src_hashes:
+                if s:
+                    conn.execute(
+                        "UPDATE mcp_tokens SET revoked = 1 WHERE token_hash = ? AND revoked = 0",
+                        (s,),
+                    )
+        self._invalidate_token_cache()
+        return n_rows
 
     def revoke_user_tokens(self, user_id: str) -> int:
         with _lock, self._conn() as conn:
@@ -1443,14 +1735,22 @@ class GatewayDB:
                 """,
                 (sid, uid, uname, fr_enc, pwd_enc, now_s),
             )
-
-            if fr_auth_token:
-                conn.execute(
-                    "UPDATE mcp_tokens SET fr_auth_token_enc=? WHERE server_id=? AND user_id=? AND revoked=0 AND (fr_auth_token_enc IS NULL OR fr_auth_token_enc='')",
-                    (fr_enc, sid, uid),
-                )
         self._invalidate_token_cache()
         self._invalidate_session_cache()
+
+    def update_token_fr_auth(self, token_hash: str, fr_auth_token: str) -> None:
+        """精准更新单个令牌绑定的底层帆软会话 Token，不覆盖同账号其它独立令牌。"""
+        th = str(token_hash or "").strip()
+        ft = str(fr_auth_token or "").strip()
+        if not th or not ft:
+            return
+        fr_enc = self.cipher.encrypt_secret(ft)
+        with _lock, self._conn() as conn:
+            conn.execute(
+                "UPDATE mcp_tokens SET fr_auth_token_enc=? WHERE token_hash=? AND revoked=0",
+                (fr_enc, th),
+            )
+        self._invalidate_token_cache(th)
 
     def get_user_fr_session(self, server_id: str, user_id: str) -> Optional[Dict[str, str]]:
         self._sync_epoch_cache("session")
@@ -1504,10 +1804,27 @@ class GatewayDB:
         return value
 
     @staticmethod
+    def _safe_audit_int(value: Any, upper: int = 2_147_483_647) -> int:
+        try:
+            n = int(value)
+        except (TypeError, ValueError, OverflowError):
+            try:
+                f = float(value)
+            except (TypeError, ValueError, OverflowError):
+                return 0
+            if not math.isfinite(f):
+                return 0
+            n = int(f)
+        if n < 0:
+            return 0
+        return min(n, upper)
+
+    @staticmethod
     def _audit_params(record: Dict[str, Any], t_prefix: str) -> tuple:
         from .sanitizer import mask_inline_text
         now = record.get("event_time") or _now_str()
         safe_raw = GatewayDB._redact_audit_value(record.get("raw_params", {}), mask_inline_text)
+        safe_injected = GatewayDB._redact_audit_value(record.get("injected_params", {}), mask_inline_text)
         safe_detail = mask_inline_text(str(record.get("detail", "")))
         return (
             now,
@@ -1520,9 +1837,9 @@ class GatewayDB:
             str(record.get("target", "")),
             str(record.get("clicked_element", "")),
             json.dumps(safe_raw, ensure_ascii=False),
-            json.dumps(record.get("injected_params", {}), ensure_ascii=False),
-            int(record.get("row_count", 0)),
-            int(record.get("latency_ms", 0)),
+            json.dumps(safe_injected, ensure_ascii=False),
+            GatewayDB._safe_audit_int(record.get("row_count", 0)),
+            GatewayDB._safe_audit_int(record.get("latency_ms", 0), 3_600_000),
             str(record.get("client_ip", "127.0.0.1")),
             str(record.get("user_agent", "")),
             str(record.get("risk_level", "NORMAL")),
@@ -1537,10 +1854,11 @@ class GatewayDB:
         ctx = get_audit_context()
         t_prefix = str(record.get("token_prefix", "")) or ctx.get("token_prefix", "")
         try:
+            params = self._audit_params(record, t_prefix)
             with _lock, self._conn() as conn:
-                cur = conn.execute(_AUDIT_INSERT_SQL, self._audit_params(record, t_prefix))
+                cur = conn.execute(_AUDIT_INSERT_SQL, params)
                 return int(cur.lastrowid)
-        except sqlite3.Error as exc:
+        except (sqlite3.Error, ValueError, OverflowError, TypeError) as exc:
             raise AuditUnavailableError(f"AUDIT_SQLITE_ERROR: {exc}") from exc
 
     def write_audit_batch(
@@ -1556,24 +1874,55 @@ class GatewayDB:
         prefixes = token_prefixes or [""] * len(records)
         row_ids: List[int] = []
         try:
+            params_list = [
+                self._audit_params(rec, str(rec.get("token_prefix", "")) or str(pfx or ""))
+                for rec, pfx in zip(records, prefixes)
+            ]
             with _lock, self._conn() as conn:
-                for rec, pfx in zip(records, prefixes):
-                    t_prefix = str(rec.get("token_prefix", "")) or str(pfx or "")
-                    cur = conn.execute(_AUDIT_INSERT_SQL, self._audit_params(rec, t_prefix))
+                for params in params_list:
+                    cur = conn.execute(_AUDIT_INSERT_SQL, params)
                     row_ids.append(int(cur.lastrowid))
-        except sqlite3.Error as exc:
+        except (sqlite3.Error, ValueError, OverflowError, TypeError) as exc:
             raise AuditUnavailableError(f"AUDIT_SQLITE_ERROR: {exc}") from exc
         return row_ids
 
-    def update_audit_detail(self, audit_id: int, detail: str, latency_ms: int) -> None:
+    def update_audit_detail(self, audit_id: int, detail: str, latency_ms: int, row_count: Optional[int] = None) -> None:
         """Update detail and total elapsed latency_ms on an existing audit record."""
-        if not audit_id or audit_id <= 0:
+        from .sanitizer import mask_inline_text
+        try:
+            aid = int(audit_id)
+        except (TypeError, ValueError, OverflowError):
             return
-        with _lock, self._conn() as conn:
-            conn.execute(
-                "UPDATE unified_report_audit SET detail = ?, latency_ms = ? WHERE id = ?",
-                (str(detail), int(latency_ms), int(audit_id)),
-            )
+        if aid <= 0:
+            return
+        safe_detail = mask_inline_text(str(detail or ""))
+        safe_latency = self._safe_audit_int(latency_ms)
+        try:
+            with _lock, self._conn() as conn:
+                if row_count is not None:
+                    conn.execute(
+                        "UPDATE unified_report_audit SET detail = ?, latency_ms = ?, row_count = ? WHERE id = ?",
+                        (safe_detail, safe_latency, self._safe_audit_int(row_count), aid),
+                    )
+                else:
+                    conn.execute(
+                        "UPDATE unified_report_audit SET detail = ?, latency_ms = ? WHERE id = ?",
+                        (safe_detail, safe_latency, aid),
+                    )
+        except (sqlite3.Error, ValueError, OverflowError, TypeError) as exc:
+            raise AuditUnavailableError(f"AUDIT_SQLITE_ERROR: {exc}") from exc
+
+    @staticmethod
+    def _audit_page_bounds(limit: Any, offset: Any, default_limit: int = 50) -> Tuple[int, int]:
+        try:
+            lim = int(limit)
+        except (TypeError, ValueError, OverflowError):
+            lim = default_limit
+        try:
+            off = int(offset)
+        except (TypeError, ValueError, OverflowError):
+            off = 0
+        return min(max(1, lim), 5000), max(0, off)
 
     def query_audit_logs(
         self,
@@ -1593,6 +1942,7 @@ class GatewayDB:
         mcp_only: bool = False,
         hide_noise: bool = False,
         category: str = "",
+        offset: int = 0,
     ) -> List[Dict[str, Any]]:
         where_sql, args = _build_audit_where(
             channel=channel, risk_level=risk_level, action=action, server_id=server_id,
@@ -1601,21 +1951,61 @@ class GatewayDB:
             min_latency_ms=min_latency_ms, mcp_only=mcp_only, hide_noise=hide_noise,
             category=category,
         )
-        sql = "SELECT * FROM unified_report_audit" + where_sql + " ORDER BY id DESC LIMIT ?"
-        args.append(limit)
+        safe_limit, safe_offset = self._audit_page_bounds(limit, offset, 100)
+        sql = "SELECT * FROM unified_report_audit" + where_sql + " ORDER BY id DESC LIMIT ? OFFSET ?"
+        args.extend([safe_limit, safe_offset])
         with self._conn() as conn:
             rows = conn.execute(sql, args).fetchall()
         return [_enrich_audit_row(r) for r in rows]
 
     def query_user_audit_logs(
-        self, user_id: str, limit: int = 100, keyword: str = "", result_status: str = ""
+        self, user_id: str, limit: int = 100, keyword: str = "", result_status: str = "", offset: int = 0
     ) -> List[Dict[str, Any]]:
         where_sql, args = _build_audit_where(keyword=keyword, result_status=result_status, forced_user_id=user_id)
-        sql = "SELECT * FROM unified_report_audit" + where_sql + " ORDER BY id DESC LIMIT ?"
-        args.append(limit)
+        safe_limit, safe_offset = self._audit_page_bounds(limit, offset, 100)
+        sql = "SELECT * FROM unified_report_audit" + where_sql + " ORDER BY id DESC LIMIT ? OFFSET ?"
+        args.extend([safe_limit, safe_offset])
         with self._conn() as conn:
             rows = conn.execute(sql, args).fetchall()
         return [_enrich_audit_row(r) for r in rows]
+
+    def query_audit_page(self, channel: str = "", risk_level: str = "", action: str = "", server_id: str = "", keyword: str = "", token_prefix_filter: str = "", user: str = "", report: str = "", result_status: str = "", time_from: str = "", time_to: str = "", min_latency_ms: int = 0, mcp_only: bool = False, hide_noise: bool = False, category: str = "", limit: int = 50, offset: int = 0) -> Dict[str, Any]:
+        """Return one page of enriched audit rows plus aggregate totals over all matches."""
+        where_sql, args = _build_audit_where(
+            channel=channel, risk_level=risk_level, action=action, server_id=server_id,
+            keyword=keyword, token_prefix_filter=token_prefix_filter, user=user, report=report,
+            result_status=result_status, time_from=time_from, time_to=time_to,
+            min_latency_ms=min_latency_ms, mcp_only=mcp_only, hide_noise=hide_noise,
+            category=category,
+        )
+        safe_limit, safe_offset = self._audit_page_bounds(limit, offset, 50)
+        page_sql = (
+            "SELECT * FROM unified_report_audit" + where_sql
+            + " ORDER BY id DESC LIMIT ? OFFSET ?"
+        )
+        agg_sql = (
+            "SELECT COUNT(*) AS total, "
+            "COALESCE(SUM(CASE WHEN channel LIKE 'MCP%' THEN 1 ELSE 0 END), 0) AS ai, "
+            "COALESCE(SUM(CASE WHEN channel IN ('MCP_EXPORT','WEB_EXPORT','EXPORT') "
+            "OR action IN ('export_link_issued','export_excel_native_stream','export_csv_native_stream','fr_toolbar_export','fr_toolbar_print') "
+            "THEN 1 ELSE 0 END), 0) AS export, "
+            "COALESCE(SUM(CASE WHEN risk_level IN ('WARN','HIGH') THEN 1 ELSE 0 END), 0) AS risk, "
+            "COALESCE(SUM(CASE WHEN latency_ms >= 3000 AND COALESCE(action,'') != 'report_dwell' THEN 1 ELSE 0 END), 0) AS slow "
+            "FROM unified_report_audit" + where_sql
+        )
+        with self._conn() as conn:
+            rows = conn.execute(page_sql, args + [safe_limit, safe_offset]).fetchall()
+            agg = conn.execute(agg_sql, args).fetchone()
+        return {
+            "items": [_enrich_audit_row(r) for r in rows],
+            "total": int(agg["total"] or 0) if agg else 0,
+            "summary": {
+                "ai": int(agg["ai"] or 0) if agg else 0,
+                "export": int(agg["export"] or 0) if agg else 0,
+                "risk": int(agg["risk"] or 0) if agg else 0,
+                "slow": int(agg["slow"] or 0) if agg else 0,
+            },
+        }
 
     def get_user_behavior_summary(self, hours: int = 24, limit: int = 30, include_test: bool = False) -> List[Dict[str, Any]]:
         """按用户维度汇总近期行为；默认排除压测/冒烟测试身份，原始审计日志不删除。"""
@@ -1630,8 +2020,8 @@ class GatewayDB:
                        SUM(CASE WHEN action IN ('query','query_cached','analyze_report') AND row_count > 0 THEN 1 ELSE 0 END) AS ok_queries,
                        SUM(CASE WHEN action = 'query_failed' OR detail LIKE '%失败%' THEN 1 ELSE 0 END) AS failures,
                        SUM(CASE WHEN action IN ('export','export_link_issued','export_excel_native_stream','export_csv_native_stream') THEN 1 ELSE 0 END) AS exports,
-                       SUM(CASE WHEN latency_ms >= 10000 THEN 1 ELSE 0 END) AS slow_calls,
-                       CAST(ROUND(AVG(latency_ms), 0) AS INTEGER) AS avg_ms,
+                       SUM(CASE WHEN latency_ms >= 10000 AND COALESCE(action,'') != 'report_dwell' THEN 1 ELSE 0 END) AS slow_calls,
+                       CAST(ROUND(AVG(CASE WHEN COALESCE(action,'') != 'report_dwell' AND latency_ms > 0 THEN latency_ms END), 0) AS INTEGER) AS avg_ms,
                        MAX(event_time) AS last_seen
                 FROM unified_report_audit
                 WHERE event_time >= ? AND user_id NOT IN ('anonymous', ''){test_excl}
@@ -1652,7 +2042,7 @@ class GatewayDB:
                 """
                 SELECT
                   COUNT(DISTINCT CASE WHEN channel IN ('WEB_VIEW','WEB_QUERY','MCP','REST') THEN user_id END) AS view_users,
-                  COALESCE(SUM(CASE WHEN channel IN ('MCP','REST') THEN 1 ELSE 0 END), 0) AS mcp_calls,
+                  COALESCE(SUM(CASE WHEN channel LIKE 'MCP%' THEN 1 ELSE 0 END), 0) AS mcp_calls,
                   COALESCE(SUM(CASE WHEN risk_level = 'HIGH' THEN 1 ELSE 0 END), 0) AS high_risk,
                   COALESCE(SUM(CASE WHEN action IN ('export_excel_native_stream','export_csv_native_stream','export_excel_fvs','export','download','fr_toolbar_export') THEN 1 ELSE 0 END), 0) AS download_events,
                   COUNT(DISTINCT CASE WHEN token_prefix <> '' THEN token_prefix END) AS active_tokens
@@ -1692,7 +2082,7 @@ class GatewayDB:
                 f"""
                 SELECT token_prefix, user_id, user_name, server_id, channel,
                        COUNT(*) AS calls,
-                       SUM(row_count) AS rows_out,
+                       SUM(CASE WHEN action IN ('query','query_cached','analyze_report','export_excel_native_stream','export_csv_native_stream','export') THEN COALESCE(row_count,0) ELSE 0 END) AS rows_out,
                        SUM(CASE WHEN risk_level = 'HIGH' THEN 1 ELSE 0 END) AS high_risk,
                        MIN(event_time) AS first_seen,
                        MAX(event_time) AS last_seen
@@ -1786,32 +2176,35 @@ class GatewayDB:
                     "count": r["calls"], "time": r["last_seen"],
                 })
 
+            export_calls_thr = max(10, min(1000, export_thr // 10000))
             for r in conn.execute(
                 f"""
-                SELECT user_id, user_name,
-                       SUM(row_count) AS total_rows, COUNT(*) AS calls,
+                SELECT user_id,
+                       SUM(CASE WHEN row_count > 0 THEN row_count ELSE 0 END) AS total_rows,
+                       COUNT(*) AS calls,
                        MAX(event_time) AS last_seen
                 FROM unified_report_audit
-                WHERE event_time >= ? AND event_time < ? AND action IN ('export','export_link_issued','download'){test_excl}
+                WHERE event_time >= ? AND event_time < ?
+                  AND action IN ('export','export_excel_native_stream','export_csv_native_stream','export_excel_fvs','fr_toolbar_export','download'){test_excl}
                 GROUP BY user_id
-                HAVING total_rows >= ?
+                HAVING (total_rows >= ? OR calls >= ?)
                 ORDER BY total_rows DESC LIMIT 20
                 """,
-                (day_start, day_end, export_thr),
+                (day_start, day_end, export_thr, export_calls_thr),
             ):
                 alerts.append({
                     "level": "HIGH", "type": "bulk_export",
-                    "title": f"异常导出量：{r['user_id']} 今日导出 {r['total_rows']} 行",
-                    "detail": f"导出事件 {r['calls']} 次 · 阈值 {export_thr} 行",
+                    "title": f"异常导出量：{r['user_id']} 今日导出 {r['calls']} 次 / {r['total_rows']} 行（阈值 {export_thr} 行）",
+                    "detail": f"今日导出 {r['calls']} 次 / {r['total_rows']} 行（阈值 {export_thr} 行）",
                     "user_id": r["user_id"], "token_prefix": "",
                     "count": r["total_rows"], "time": r["last_seen"],
                 })
 
             for r in conn.execute(
-                """
+                f"""
                 SELECT client_ip, user_id, COUNT(*) AS calls, MAX(event_time) AS last_seen
                 FROM unified_report_audit
-                WHERE event_time >= ? AND event_time < ? AND action = 'login_failed'
+                WHERE event_time >= ? AND event_time < ? AND action = 'login_failed'{test_excl}
                 GROUP BY client_ip, user_id
                 HAVING calls >= ?
                 ORDER BY calls DESC LIMIT 20
@@ -1823,6 +2216,7 @@ class GatewayDB:
                     "title": f"登录失败集中：{r['user_id']} 来自 {r['client_ip']} 共 {r['calls']} 次",
                     "detail": f"阈值 {loginfail_thr} 次/日，建议核查该账号",
                     "user_id": r["user_id"], "token_prefix": "",
+                    "client_ip": r["client_ip"],
                     "count": r["calls"], "time": r["last_seen"],
                 })
 

@@ -1,5 +1,6 @@
 import asyncio
 import concurrent.futures
+import contextlib
 import hashlib
 import contextvars
 import json
@@ -7,6 +8,7 @@ import os
 import re
 import tempfile
 import threading
+import uuid
 import zlib
 import time
 import urllib.parse
@@ -15,6 +17,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, AsyncIterator, Deque, Dict, List, Optional, Tuple
 
 
+import httpx
 from fastapi import HTTPException
 
 
@@ -22,6 +25,7 @@ from .database import AuditUnavailableError, GatewayDB, get_audit_context, mcp_r
 from .fr_client import (
     FRAuthExpiredError,
     FRClientError,
+    _fr_auth_headers,
     _stamp_worksheet_xml,
     build_export_watermark_text,
     decode_fr_jwt_claims,
@@ -63,6 +67,7 @@ _TREE_CACHE_TTL = 300.0
 _PARAM_CACHE_TTL = 900.0
 _tree_cache: Dict[Tuple[str, str], Tuple[float, List[Dict[str, Any]]]] = {}
 _param_cache: Dict[Tuple[str, str, str], Tuple[float, Dict[str, Any]]] = {}
+_param_probe_fail_closed_override: contextvars.ContextVar[Optional[bool]] = contextvars.ContextVar("param_probe_fail_closed_override", default=None)
 _param_options_cache: Dict[Tuple[str, str, str], Tuple[float, Dict[str, List[Dict[str, str]]]]] = {}
 _inflight_param_probes: Dict[Tuple[str, str, str], asyncio.Task] = {}
 
@@ -236,6 +241,15 @@ _EXPORT_RESULT_CACHE_MAX_ITEMS = 12
 _EXPORT_RESULT_CACHE: "OrderedDict[str, Tuple[float, str, str, bytes]]" = OrderedDict()
 _EXPORT_INFLIGHT: Dict[str, asyncio.Task] = {}
 _EXPORT_PREFETCH_TASKS: set = set()
+_EXPORT_DISK_CLEANUP_SEQ = [0]
+_EXPORT_LEASE_TTL = 90.0
+_EXPORT_LEASE_WAIT_TIMEOUT = 20.0
+_EXPORT_PEER_TOTAL_WAIT = 100.0
+_EXPORT_LEASE_HEARTBEAT_INTERVAL = 18.0
+_EXPORT_LEASE_POLL_INTERVAL = 0.2
+_EXPORT_QUEUE_TIMEOUT = 30.0
+_EXPORT_STREAM_IDLE_TIMEOUT = 60.0
+_EXPORT_DISK_SWEEP_MAX_FILES = 200
 
 
 class _ExportTooLarge(Exception):
@@ -272,27 +286,111 @@ def _export_cache_key(
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
-def _export_cache_get(key: str) -> Optional[Tuple[str, str, bytes]]:
-    ent = _EXPORT_RESULT_CACHE.get(key)
-    if not ent:
-        return None
-    ts_c, fn_c, mt_c, data_c = ent
-    if (time.time() - float(ts_c)) > _EXPORT_RESULT_CACHE_TTL:
-        try:
-            _EXPORT_RESULT_CACHE.pop(key, None)
-        except Exception:
-            pass
-        return None
+def _export_disk_cache_dir() -> str:
+    db_p = str(getattr(db, "db_path", "") or "gateway.db")
+    return os.path.join(os.path.dirname(os.path.abspath(db_p)), "export_file_cache")
+
+
+def _export_disk_stem(key: str) -> str:
+    return hashlib.sha256(str(key).encode("utf-8")).hexdigest()
+
+
+def _export_disk_read_sync(key: str) -> Optional[Tuple[str, str, bytes]]:
     try:
-        _EXPORT_RESULT_CACHE.move_to_end(key)
+        d = _export_disk_cache_dir()
+        stem = _export_disk_stem(key)
+        bp = os.path.join(d, stem + ".bin")
+        mp = os.path.join(d, stem + ".meta.json")
+        for _attempt in range(2):
+            try:
+                st = os.stat(bp)
+                if st.st_size <= 0 or st.st_size > _EXPORT_RESULT_CACHE_MAX_BYTES:
+                    return None
+                if (time.time() - float(st.st_mtime)) > _EXPORT_RESULT_CACHE_TTL:
+                    return None
+                with open(bp, "rb") as f:
+                    data = f.read(_EXPORT_RESULT_CACHE_MAX_BYTES + 1)
+                if not data or len(data) > _EXPORT_RESULT_CACHE_MAX_BYTES or len(data) != int(st.st_size):
+                    continue
+                fn = "export.xlsx" if data[:2] != b"\xef\xbb" else "export.csv"
+                mt = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" if fn.endswith(".xlsx") else "text/csv; charset=utf-8"
+                meta_checked = False
+                try:
+                    with open(mp, "r", encoding="utf-8") as mf:
+                        meta = json.loads(mf.read(8192) or "{}")
+                    if isinstance(meta, dict):
+                        if meta.get("size") is not None:
+                            try:
+                                if int(meta.get("size")) != len(data):
+                                    continue
+                            except (TypeError, ValueError):
+                                continue
+                            meta_checked = True
+                        if meta.get("filename"):
+                            fn = str(meta["filename"])
+                        if meta.get("media_type"):
+                            mt = str(meta["media_type"])
+                except Exception:
+                    pass
+                if meta_checked or len(data) > 0:
+                    return fn, mt, data
+            except FileNotFoundError:
+                continue
+        return None
     except Exception:
-        pass
-    return fn_c, mt_c, data_c
+        return None
 
 
-def _export_cache_put(key: str, filename: str, media_type: str, data: bytes) -> None:
+def _export_disk_write_sync(key: str, filename: str, media_type: str, data: bytes) -> None:
     if not key or not data or len(data) > _EXPORT_RESULT_CACHE_MAX_BYTES:
         return
+    d = _export_disk_cache_dir()
+    os.makedirs(d, exist_ok=True)
+    stem = _export_disk_stem(key)
+    bp = os.path.join(d, stem + ".bin")
+    mp = os.path.join(d, stem + ".meta.json")
+    tmp_b = f"{bp}.tmp.{os.getpid()}.{uuid.uuid4().hex}"
+    tmp_m = f"{mp}.tmp.{os.getpid()}.{uuid.uuid4().hex}"
+    try:
+        with open(tmp_b, "wb") as f:
+            f.write(data)
+        with open(tmp_m, "w", encoding="utf-8") as f:
+            f.write(json.dumps({"filename": str(filename), "media_type": str(media_type), "size": len(data)}, ensure_ascii=False))
+        os.replace(tmp_b, bp)
+        os.replace(tmp_m, mp)
+    finally:
+        for _p in (tmp_b, tmp_m):
+            try:
+                if os.path.exists(_p):
+                    os.remove(_p)
+            except Exception:
+                pass
+
+
+def _export_disk_sweep_sync() -> None:
+    try:
+        d = _export_disk_cache_dir()
+        if not os.path.isdir(d):
+            return
+        cutoff = time.time() - _EXPORT_RESULT_CACHE_TTL
+        seen = 0
+        for name in os.listdir(d):
+            seen += 1
+            if seen > _EXPORT_DISK_SWEEP_MAX_FILES:
+                break
+            if not (name.endswith(".bin") or ".meta.json" in name or ".tmp." in name):
+                continue
+            p = os.path.join(d, name)
+            try:
+                if os.path.isfile(p) and os.path.getmtime(p) < cutoff:
+                    os.remove(p)
+            except Exception:
+                pass
+    except Exception:
+        pass
+
+
+def _export_cache_mem_put(key: str, filename: str, media_type: str, data: bytes) -> None:
     _EXPORT_RESULT_CACHE[key] = (time.time(), str(filename), str(media_type), data)
     try:
         _EXPORT_RESULT_CACHE.move_to_end(key)
@@ -305,8 +403,386 @@ def _export_cache_put(key: str, filename: str, media_type: str, data: bytes) -> 
         _EXPORT_RESULT_CACHE.popitem(last=False)
 
 
+def _export_cache_get(key: str) -> Optional[Tuple[str, str, bytes]]:
+    ent = _EXPORT_RESULT_CACHE.get(key)
+    if ent:
+        ts_c, fn_c, mt_c, data_c = ent
+        if (time.time() - float(ts_c)) <= _EXPORT_RESULT_CACHE_TTL:
+            try:
+                _EXPORT_RESULT_CACHE.move_to_end(key)
+            except Exception:
+                pass
+            return fn_c, mt_c, data_c
+        try:
+            _EXPORT_RESULT_CACHE.pop(key, None)
+        except Exception:
+            pass
+    hit_d = _export_disk_read_sync(key)
+    if hit_d is not None:
+        _export_cache_mem_put(key, hit_d[0], hit_d[1], hit_d[2])
+        return hit_d
+    return None
+
+
+def _export_cache_put(key: str, filename: str, media_type: str, data: bytes) -> None:
+    if not key or not data or len(data) > _EXPORT_RESULT_CACHE_MAX_BYTES:
+        return
+    _export_cache_mem_put(key, filename, media_type, data)
+    try:
+        _export_disk_write_sync(key, filename, media_type, data)
+    except Exception:
+        pass
+    _EXPORT_DISK_CLEANUP_SEQ[0] += 1
+    if _EXPORT_DISK_CLEANUP_SEQ[0] % 20 == 0:
+        try:
+            loop = asyncio.get_running_loop()
+            loop.create_task(asyncio.to_thread(_export_disk_sweep_sync))
+        except RuntimeError:
+            try:
+                _export_disk_sweep_sync()
+            except Exception:
+                pass
+        except Exception:
+            pass
+
+
+async def _export_cache_get_async(key: str) -> Optional[Tuple[str, str, bytes]]:
+    ent = _EXPORT_RESULT_CACHE.get(key)
+    if ent:
+        ts_c, fn_c, mt_c, data_c = ent
+        if (time.time() - float(ts_c)) <= _EXPORT_RESULT_CACHE_TTL:
+            try:
+                _EXPORT_RESULT_CACHE.move_to_end(key)
+            except Exception:
+                pass
+            return fn_c, mt_c, data_c
+        try:
+            _EXPORT_RESULT_CACHE.pop(key, None)
+        except Exception:
+            pass
+    hit_d = await asyncio.to_thread(_export_disk_read_sync, key)
+    if hit_d is not None:
+        _export_cache_mem_put(key, hit_d[0], hit_d[1], hit_d[2])
+        return hit_d
+    return None
+
+
+async def _export_cache_put_async(key: str, filename: str, media_type: str, data: bytes) -> None:
+    if not key or not data or len(data) > _EXPORT_RESULT_CACHE_MAX_BYTES:
+        return
+    _export_cache_mem_put(key, filename, media_type, data)
+    try:
+        await asyncio.to_thread(_export_disk_write_sync, key, filename, media_type, data)
+    except Exception:
+        pass
+    _EXPORT_DISK_CLEANUP_SEQ[0] += 1
+    if _EXPORT_DISK_CLEANUP_SEQ[0] % 20 == 0:
+        try:
+            loop = asyncio.get_running_loop()
+            loop.create_task(asyncio.to_thread(_export_disk_sweep_sync))
+        except Exception:
+            pass
+
+
 def _export_cache_clear() -> None:
     _EXPORT_RESULT_CACHE.clear()
+    try:
+        d = _export_disk_cache_dir()
+        if not os.path.isdir(d):
+            return
+        for name in os.listdir(d):
+            if not re.fullmatch(r"[0-9a-f]{64}\.(bin|meta\.json)(\.tmp\..*)?", name):
+                continue
+            try:
+                os.remove(os.path.join(d, name))
+            except Exception:
+                pass
+    except Exception:
+        pass
+
+
+def _export_lease_key(cache_key: str) -> str:
+    return "exlease:" + hashlib.sha256(str(cache_key).encode("utf-8")).hexdigest()
+
+
+def _export_lease_acquire_sync(lease_key: str) -> Optional[str]:
+    now_ts = time.time()
+    token = f"{os.getpid()}:{time.time_ns()}"
+    state_val = json.dumps({"pid": os.getpid(), "ts": now_ts, "token": token}, separators=(",", ":"))
+    try:
+        with db._conn() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT updated_at FROM runtime_guard_state WHERE guard_key = ?",
+                (lease_key,),
+            ).fetchone()
+            if row is not None and (now_ts - float(row[0] or 0.0)) <= float(_EXPORT_LEASE_TTL):
+                conn.rollback()
+                return ""
+            conn.execute(
+                "INSERT INTO runtime_guard_state(guard_key, state_value, updated_at) VALUES (?,?,?) "
+                "ON CONFLICT(guard_key) DO UPDATE SET state_value=excluded.state_value, updated_at=excluded.updated_at",
+                (lease_key, state_val, now_ts),
+            )
+            conn.commit()
+            return token
+    except Exception:
+        return None
+
+
+def _export_lease_release_sync(lease_key: str, token: str) -> None:
+    if not lease_key or not token:
+        return
+    try:
+        with db._conn() as conn:
+            conn.execute(
+                "DELETE FROM runtime_guard_state WHERE guard_key = ? AND state_value LIKE ?",
+                (lease_key, f'%"token":"{token}"%'),
+            )
+            conn.commit()
+    except Exception:
+        pass
+
+
+def _export_lease_renew_sync(lease_key: str, token: str) -> bool:
+    if not lease_key or not token:
+        return False
+    try:
+        with db._conn() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT state_value FROM runtime_guard_state WHERE guard_key = ?",
+                (lease_key,),
+            ).fetchone()
+            if not row:
+                conn.rollback()
+                return False
+            sv = str(row[0] or "")
+            matched = False
+            try:
+                obj = json.loads(sv)
+                matched = isinstance(obj, dict) and str(obj.get("token") or "") == str(token)
+            except Exception:
+                matched = False
+            if not matched:
+                conn.rollback()
+                return False
+            cur = conn.execute(
+                "UPDATE runtime_guard_state SET updated_at = ? WHERE guard_key = ? AND state_value = ?",
+                (time.time(), lease_key, sv),
+            )
+            conn.commit()
+            return int(cur.rowcount or 0) > 0
+    except Exception:
+        return False
+
+
+class _ExportLeaseHeartbeat:
+    def __init__(self, lease_key: str, token: str, interval_s: float = 0.0) -> None:
+        self.lease_key = str(lease_key or "")
+        self.token = str(token or "")
+        self.interval_s = float(interval_s or 0.0)
+        self.state: Dict[str, Any] = {"lost": False, "renewals": 0}
+        self.task: Optional[asyncio.Task] = None
+
+    @property
+    def lost(self) -> bool:
+        return bool(self.state.get("lost"))
+
+    def _current_interval(self) -> float:
+        if self.interval_s > 0:
+            return max(0.05, self.interval_s)
+        ttl = max(0.2, float(_EXPORT_LEASE_TTL or 90.0))
+        return max(0.05, min(float(_EXPORT_LEASE_HEARTBEAT_INTERVAL), ttl / 4.0))
+
+    async def _beat_loop(self) -> None:
+        while True:
+            try:
+                await asyncio.sleep(self._current_interval())
+                ok = await asyncio.to_thread(_export_lease_renew_sync, self.lease_key, self.token)
+                if ok:
+                    self.state["renewals"] = int(self.state.get("renewals") or 0) + 1
+                else:
+                    self.state["lost"] = True
+            except asyncio.CancelledError:
+                raise
+            except BaseException:
+                pass
+
+    async def start(self) -> "_ExportLeaseHeartbeat":
+        if self.task is None and self.lease_key and self.token:
+            self.task = asyncio.create_task(self._beat_loop())
+        return self
+
+    def stop_sync(self) -> None:
+        t = self.task
+        self.task = None
+        if t is not None and not t.done():
+            try:
+                t.cancel()
+            except BaseException:
+                pass
+
+    async def stop(self) -> None:
+        t = self.task
+        self.stop_sync()
+        if t is not None:
+            try:
+                await t
+            except BaseException:
+                pass
+
+    async def aclose(self) -> None:
+        await self.stop()
+
+
+@contextlib.asynccontextmanager
+async def _export_lease_heartbeat(lease_key: str, token: str):
+    hb = _ExportLeaseHeartbeat(lease_key, token)
+    await hb.start()
+    try:
+        yield hb
+    finally:
+        hb.stop_sync()
+        if lease_key and token:
+            try:
+                await asyncio.to_thread(_export_lease_release_sync, lease_key, token)
+            except BaseException:
+                pass
+
+
+def _export_stream_cleanup_resources(st: Dict[str, Any]) -> None:
+    hb = st.get("hb")
+    if hb is not None:
+        try:
+            hb.stop_sync()
+        except BaseException:
+            pass
+    if st.get("sem_held"):
+        st["sem_held"] = False
+        sem = st.get("sem")
+        if sem is not None:
+            try:
+                sem.release()
+            except BaseException:
+                pass
+    l_key = str(st.get("lease_key") or "")
+    l_tok = str(st.get("lease_token") or "")
+    st["lease_token"] = ""
+    if l_key and l_tok:
+        try:
+            _export_lease_release_sync(l_key, l_tok)
+        except BaseException:
+            pass
+
+
+class _ManagedExportStream:
+    def __init__(self, inner_gen: Optional[AsyncIterator[bytes]], st: Dict[str, Any]) -> None:
+        self._inner_gen = inner_gen
+        self.st = st
+
+    def __aiter__(self) -> "_ManagedExportStream":
+        return self
+
+    async def __anext__(self) -> bytes:
+        if self.st.get("closed"):
+            raise StopAsyncIteration
+        self.st["started"] = True
+        try:
+            return await self._inner_gen.__anext__()
+        except StopAsyncIteration:
+            await self.aclose()
+            raise
+        except BaseException:
+            try:
+                await self.aclose()
+            except BaseException:
+                pass
+            raise
+
+    async def _cleanup_once(self) -> None:
+        st = self.st
+        lock = st.get("cleanup_lock")
+        if lock is not None:
+            with lock:
+                if st.get("closed"):
+                    return
+                st["closed"] = True
+        else:
+            if st.get("closed"):
+                return
+            st["closed"] = True
+        try:
+            inner = self._inner_gen
+            if inner is not None:
+                close_fn = getattr(inner, "aclose", None)
+                if close_fn is not None:
+                    try:
+                        await close_fn()
+                    except BaseException:
+                        pass
+        finally:
+            _export_stream_cleanup_resources(st)
+
+    async def aclose(self) -> None:
+        await self._cleanup_once()
+
+
+async def _export_wait_for_peer_cache(cache_key: str, timeout_s: float) -> Optional[Tuple[str, str, bytes]]:
+    deadline = time.monotonic() + max(0.0, float(timeout_s))
+    while True:
+        hit = await _export_cache_get_async(cache_key)
+        if hit is not None:
+            return hit
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            return None
+        await asyncio.sleep(min(max(0.01, float(_EXPORT_LEASE_POLL_INTERVAL)), rem))
+
+
+async def _export_lease_acquire_or_wait_peer(cache_key: str, lease_key: str) -> Tuple[str, Optional[Tuple[str, str, bytes]]]:
+    if not lease_key:
+        return "", None
+    token = await asyncio.to_thread(_export_lease_acquire_sync, lease_key)
+    for _attempt in range(3):
+        if token is not None:
+            break
+        await asyncio.sleep(0.1 * (_attempt + 1))
+        token = await asyncio.to_thread(_export_lease_acquire_sync, lease_key)
+    if token is None:
+        raise HTTPException(status_code=503, detail="导出租约数据库暂时不可用，请稍后重试")
+    if token:
+        return str(token), None
+    total_wait = max(0.0, float(_EXPORT_PEER_TOTAL_WAIT))
+    t_start = time.monotonic()
+    first_to = max(0.0, float(_EXPORT_LEASE_WAIT_TIMEOUT))
+    if total_wait > 0 and (first_to <= 0 or first_to > total_wait):
+        first_to = total_wait
+    hit = await _export_wait_for_peer_cache(cache_key, first_to)
+    if hit is not None:
+        return "", hit
+    while True:
+        token = await asyncio.to_thread(_export_lease_acquire_sync, lease_key)
+        if token:
+            return str(token), None
+        hit = await _export_cache_get_async(cache_key)
+        if hit is not None:
+            return "", hit
+        rem = total_wait - (time.monotonic() - t_start)
+        if rem <= 0:
+            break
+        poll_to = min(max(0.05, float(_EXPORT_LEASE_WAIT_TIMEOUT or 0.2)), rem)
+        hit = await _export_wait_for_peer_cache(cache_key, poll_to)
+        if hit is not None:
+            return "", hit
+    raise HTTPException(status_code=503, detail="相同导出正在其它进程生成中，请稍后点击重试（结果已自动合并缓存）")
+
+
+async def _export_next_item(it: AsyncIterator[bytes]) -> Tuple[bool, bytes]:
+    try:
+        return True, await it.__anext__()
+    except StopAsyncIteration:
+        return False, b""
 
 
 async def _consume_export_stream_capped(
@@ -315,11 +791,22 @@ async def _consume_export_stream_capped(
     user_id: str,
     user_name: str,
     cap_bytes: int,
+    hb: Optional[_ExportLeaseHeartbeat] = None,
 ) -> bytes:
     buf = bytearray()
     total = 0
+    it = gen.__aiter__()
+    idle_to = max(0.05, float(_EXPORT_STREAM_IDLE_TIMEOUT or 60.0))
     try:
-        async for chunk in gen:
+        while True:
+            try:
+                ok, chunk = await asyncio.wait_for(_export_next_item(it), timeout=idle_to)
+            except (asyncio.TimeoutError, TimeoutError) as exc:
+                raise HTTPException(status_code=504, detail="上游导出流数据空闲超时，已主动终止并释放导出资源") from exc
+            if not ok:
+                break
+            if hb is not None and hb.state.get("lost"):
+                raise HTTPException(status_code=503, detail="导出任务租约已失效，已中止导出以避免覆盖新持有者缓存")
             if not chunk:
                 continue
             total += len(chunk)
@@ -369,7 +856,11 @@ async def _prefetch_export_job(
 ) -> None:
     """导出链接签发后后台预生成（同人同参数 4 分钟内复用）：用户点链接时直接取结果或合并同一在途导出，避免重复跑帆软重 SQL。"""
     key: Optional[str] = None
+    lease_key = ""
+    lease_token = ""
+    hb: Optional[_ExportLeaseHeartbeat] = None
     me = asyncio.current_task()
+    settings: Dict[str, Any] = {}
     try:
         settings = db.get_settings()
         server, server_id, user_id, user_name, dept_id = _resolve_user_ctx(token_info)
@@ -379,25 +870,51 @@ async def _prefetch_export_job(
         params_resolved, _notes = await resolve_biz_params(token_info, server, target, params, expand_all=expand_list)
         extype = str(settings.get("excel_export_type") or "").strip().lower()
         key = _export_cache_key(token_info, target["entry_id"], fmt_norm, extype, params_resolved)
-        if _export_cache_get(key) is not None or key in _EXPORT_INFLIGHT:
+        if await _export_cache_get_async(key) is not None or key in _EXPORT_INFLIGHT:
             return
         _EXPORT_INFLIGHT[key] = me
+        lease_key = _export_lease_key(key)
+        lease_token, peer_hit = await _export_lease_acquire_or_wait_peer(key, lease_key)
+        if peer_hit is not None or not lease_token:
+            return
+        hb = _ExportLeaseHeartbeat(lease_key, lease_token)
+        await hb.start()
         export_sem = _get_export_semaphore(int(settings.get("max_concurrent_exports", 12)))
-        await export_sem.acquire()
+        sem_taken = False
         try:
+            try:
+                await asyncio.wait_for(export_sem.acquire(), timeout=max(0.05, float(_EXPORT_QUEUE_TIMEOUT or 30.0)))
+                sem_taken = True
+            except (asyncio.TimeoutError, TimeoutError) as exc:
+                raise HTTPException(status_code=503, detail="导出并发槽位排队超时，当前导出任务繁忙，请稍后重试") from exc
             filename, media_type, inner_gen, _src_tag, _st = await _open_export_stream_smart(
                 token_info, server, server_id, target, params_resolved, extype,
                 float(settings.get("export_timeout_seconds", 240)), fmt_norm,
             )
             data = await _consume_export_stream_capped(
-                inner_gen, fmt_norm, str(user_id or ""), str(user_name or ""), _EXPORT_RESULT_CACHE_MAX_BYTES
+                inner_gen, fmt_norm, str(user_id or ""), str(user_name or ""), _EXPORT_RESULT_CACHE_MAX_BYTES, hb=hb
             )
-            _export_cache_put(key, filename, media_type, data)
+            if hb is None or not hb.state.get("lost"):
+                await _export_cache_put_async(key, filename, media_type, data)
         finally:
-            export_sem.release()
-    except BaseException:
-        pass
+            if sem_taken:
+                export_sem.release()
+    except asyncio.CancelledError:
+        raise
+    except BaseException as exc:
+        try:
+            if _is_upstream_anti_scrape_error(exc):
+                await _trip_upstream_circuit(settings if settings else db.get_settings())
+        except Exception:
+            pass
     finally:
+        if hb is not None:
+            hb.stop_sync()
+        if lease_key and lease_token:
+            try:
+                await asyncio.to_thread(_export_lease_release_sync, lease_key, lease_token)
+            except Exception:
+                pass
         if key and me is not None and _EXPORT_INFLIGHT.get(key) is me:
             _EXPORT_INFLIGHT.pop(key, None)
 
@@ -425,6 +942,9 @@ def _schedule_export_prefetch(
 
 _FR_SESSION_REUSE_TTL = 600.0
 _FR_SESSION_SAVE_SEQ = [0]
+_FR_SESSION_LOCK = threading.RLock()
+_FR_SESSION_MAX_PER_USER = 8
+_FR_SESSION_BG_TASKS: set = set()
 
 
 def _fr_session_state_key(server_id: str, user_id: str, entry_id: str, params_resolved: Dict[str, Any]) -> str:
@@ -435,20 +955,163 @@ def _fr_session_state_key(server_id: str, user_id: str, entry_id: str, params_re
     return "frsess:" + hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
-def _save_reusable_fr_session(server_id: str, user_id: str, entry_id: str, params_resolved: Dict[str, Any], sid: Any) -> None:
-    """把已算好报表的帆软 sessionID 写入跨 worker 共享状态（10 分钟内同人同参数可直接复用导出）。"""
+def _fr_session_reuse_ttl() -> float:
+    try:
+        return float(db.get_settings().get("fr_session_reuse_ttl_seconds", 600) or 600)
+    except Exception:
+        return 600.0
+
+
+async def _close_fr_session_best_effort(fr_base_url: str, fr_auth_token: str, sid: str, timeout_s: float = 2.0) -> None:
+    if not fr_base_url or not sid:
+        return
+    to = max(0.2, float(timeout_s or 2.0))
+    base = str(fr_base_url).rstrip("/")
+    try:
+        async with httpx.AsyncClient(timeout=to, trust_env=False) as client:
+            await asyncio.wait_for(
+                client.get(
+                    f"{base}/view/report",
+                    params={"op": "closesessionid", "sessionID": str(sid)},
+                    headers=_fr_auth_headers(fr_auth_token, {"sessionID": str(sid)}),
+                ),
+                timeout=to,
+            )
+    except BaseException:
+        pass
+
+
+def _schedule_close_fr_session_best_effort(server_base: str, fr_token: str, sid: Any) -> None:
+    if not server_base or not fr_token or not sid:
+        return
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return
+    try:
+        t = loop.create_task(_close_fr_session_best_effort(str(server_base), str(fr_token), str(sid)))
+        _FR_SESSION_BG_TASKS.add(t)
+        t.add_done_callback(_FR_SESSION_BG_TASKS.discard)
+    except Exception:
+        pass
+
+
+def _fr_session_cas_delete_row(conn: Any, guard_key: str, sid_snapshot: str) -> bool:
+    if not guard_key or not sid_snapshot:
+        return False
+    cur = conn.execute(
+        "DELETE FROM runtime_guard_state WHERE guard_key = ? AND state_value = ?",
+        (guard_key, sid_snapshot),
+    )
+    return int(cur.rowcount or 0) > 0
+
+
+def _save_reusable_fr_session(
+    server_id: str,
+    user_id: str,
+    entry_id: str,
+    params_resolved: Dict[str, Any],
+    sid: Any,
+    server_base: str = "",
+    fr_token: str = "",
+) -> None:
+    """把已算好报表的帆软 sessionID 写入跨 worker 共享状态（按配置 TTL 内同人同参数可直接复用导出）；覆盖或淘汰旧会话时尽力关闭上游会话。"""
     if not sid:
         return
     try:
         key = _fr_session_state_key(server_id, user_id, entry_id, params_resolved)
-        db.set_guard_state(key, str(sid))
-        _FR_SESSION_SAVE_SEQ[0] += 1
-        if _FR_SESSION_SAVE_SEQ[0] % 25 == 0:
+        idx_key = f"frsess_idx:{server_id}:{user_id}"
+        now_ts = time.time()
+        ttl = _fr_session_reuse_ttl()
+        close_sids: List[str] = []
+        seen_close = set()
+
+        def _mark_close(s_val: str) -> None:
+            if s_val and s_val not in seen_close:
+                seen_close.add(s_val)
+                close_sids.append(s_val)
+
+        with _FR_SESSION_LOCK:
             with db._conn() as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                row_old = conn.execute(
+                    "SELECT state_value FROM runtime_guard_state WHERE guard_key = ?",
+                    (key,),
+                ).fetchone()
+                old_sid_val = str(row_old[0] or "") if row_old else ""
+                if old_sid_val and old_sid_val != str(sid) and server_base and fr_token:
+                    _mark_close(old_sid_val)
                 conn.execute(
-                    "DELETE FROM runtime_guard_state WHERE guard_key LIKE 'frsess:%' AND updated_at < ?",
-                    (time.time() - _FR_SESSION_REUSE_TTL,),
+                    "INSERT INTO runtime_guard_state(guard_key, state_value, updated_at) VALUES (?,?,?) "
+                    "ON CONFLICT(guard_key) DO UPDATE SET state_value=excluded.state_value, updated_at=excluded.updated_at",
+                    (key, str(sid), now_ts),
                 )
+                try:
+                    row_idx = conn.execute(
+                        "SELECT state_value FROM runtime_guard_state WHERE guard_key = ?",
+                        (idx_key,),
+                    ).fetchone()
+                    idx_items: List[List[Any]] = []
+                    if row_idx and row_idx[0]:
+                        parsed = json.loads(str(row_idx[0]) or "[]")
+                        if isinstance(parsed, list):
+                            for it in parsed:
+                                if not (isinstance(it, list) and len(it) >= 2):
+                                    continue
+                                try:
+                                    ts_it = float(it[1] or 0.0)
+                                except (TypeError, ValueError):
+                                    continue
+                                k_it = str(it[0])
+                                if k_it == key or ts_it < now_ts - ttl:
+                                    continue
+                                snap = str(it[2] or "") if len(it) >= 3 else ""
+                                if not snap:
+                                    r_cur = conn.execute(
+                                        "SELECT state_value FROM runtime_guard_state WHERE guard_key = ?",
+                                        (k_it,),
+                                    ).fetchone()
+                                    snap = str(r_cur[0] or "") if r_cur else ""
+                                if snap:
+                                    idx_items.append([k_it, ts_it, snap])
+                    idx_items.append([key, now_ts, str(sid)])
+                    idx_items.sort(key=lambda it: float(it[1] or 0.0), reverse=True)
+                    keep_items = idx_items[:_FR_SESSION_MAX_PER_USER]
+                    evict_items = idx_items[_FR_SESSION_MAX_PER_USER:]
+                    conn.execute(
+                        "INSERT INTO runtime_guard_state(guard_key, state_value, updated_at) VALUES (?,?,?) "
+                        "ON CONFLICT(guard_key) DO UPDATE SET state_value=excluded.state_value, updated_at=excluded.updated_at",
+                        (idx_key, json.dumps(keep_items, ensure_ascii=False), now_ts),
+                    )
+                    for ev in evict_items:
+                        ev_k = str(ev[0])
+                        if ev_k == key:
+                            continue
+                        ev_snap = str(ev[2] or "")
+                        if ev_snap and _fr_session_cas_delete_row(conn, ev_k, ev_snap):
+                            _mark_close(ev_snap)
+                except Exception:
+                    pass
+                _FR_SESSION_SAVE_SEQ[0] += 1
+                if _FR_SESSION_SAVE_SEQ[0] % 25 == 0:
+                    cutoff = now_ts - ttl
+                    idx_cutoff = now_ts - max(ttl * 2.0, 3600.0)
+                    cur = conn.execute(
+                        "SELECT guard_key, state_value FROM runtime_guard_state WHERE guard_key LIKE 'frsess:%' AND updated_at < ? LIMIT 200",
+                        (cutoff,),
+                    )
+                    for r in cur.fetchall():
+                        rk = str(r[0])
+                        rv = str(r[1] or "")
+                        if rv and rk != key and _fr_session_cas_delete_row(conn, rk, rv):
+                            _mark_close(rv)
+                    conn.execute(
+                        "DELETE FROM runtime_guard_state WHERE guard_key LIKE 'frsess_idx:%' AND updated_at < ?",
+                        (idx_cutoff,),
+                    )
+                conn.commit()
+        for _csid in close_sids:
+            _schedule_close_fr_session_best_effort(server_base, fr_token, _csid)
     except Exception:
         pass
 
@@ -459,18 +1122,28 @@ def _load_reusable_fr_session(server_id: str, user_id: str, entry_id: str, param
         if not g:
             return None
         val, ts = g
-        if not val or (time.time() - float(ts or 0)) > _FR_SESSION_REUSE_TTL:
+        if not val or (time.time() - float(ts or 0)) > _fr_session_reuse_ttl():
             return None
         return str(val)
     except Exception:
         return None
 
 
-def _drop_reusable_fr_session(server_id: str, user_id: str, entry_id: str, params_resolved: Dict[str, Any]) -> None:
+def _drop_reusable_fr_session(server_id: str, user_id: str, entry_id: str, params_resolved: Dict[str, Any], expected_sid: str = "") -> bool:
     try:
-        db.set_guard_state(_fr_session_state_key(server_id, user_id, entry_id, params_resolved), "")
+        key = _fr_session_state_key(server_id, user_id, entry_id, params_resolved)
+        if expected_sid:
+            with db._conn() as conn:
+                cur = conn.execute(
+                    "DELETE FROM runtime_guard_state WHERE guard_key = ? AND state_value = ?",
+                    (key, str(expected_sid)),
+                )
+                conn.commit()
+                return int(cur.rowcount or 0) > 0
+        db.set_guard_state(key, "")
+        return True
     except Exception:
-        pass
+        return False
 
 
 async def _query_live_keep_session(*a, _session_out, **kw):
@@ -514,8 +1187,22 @@ async def _open_export_stream_smart(
                 )
                 return fn, mt, gen, "reuse_session", stage_timings
             except Exception:
-                _drop_reusable_fr_session(server_id, uid, target["entry_id"], params_resolved)
+                _drop_reusable_fr_session(server_id, uid, target["entry_id"], params_resolved, expected_sid=str(sid))
                 stage_timings = {}
+    try:
+        _cb_until = _get_cb_open_until(db.get_settings())
+    except Exception:
+        _cb_until = float(_local_cb_open_until or 0.0)
+    if _cb_until > time.time():
+        _rem = max(1, int(_cb_until - time.time()) + 1)
+        raise HTTPException(
+            status_code=503,
+            detail=(
+                f"帆软上游防刷熔断保护生效中（剩余冷却约 {_rem} 秒），已暂停新开实时导出会话；"
+                "缓存命中与已有会话复用不受影响，请稍后重试"
+            ),
+            headers={"Retry-After": str(_rem)},
+        )
     fr_tok = _get_fr_token(token_info)
     fn, mt, gen = await open_native_excel_export_stream(
         fr_base_url=server["base_url"],
@@ -613,6 +1300,7 @@ _self_heal_inflight: set = set()
 
 _EPHEMERAL_DS_KEYS = frozenset(("_fs_cache", "_view_cache", "_analysis_cache"))
 _MAX_SHARED_CACHE_BLOB_BYTES = 15 * 1024 * 1024
+_MAX_SHARED_CACHE_RAW_BYTES = 256 * 1024 * 1024
 
 
 def _snapshot_for_shared_cache(fr_res: Dict[str, Any]) -> Dict[str, Any]:
@@ -645,7 +1333,10 @@ def _shared_cache_read_sync(key_hex: str, now_ts: float) -> Optional[Tuple[float
         return None
     ts, payload = row
     try:
-        raw = zlib.decompress(db.cipher.decrypt_bytes(payload))
+        dec = zlib.decompressobj()
+        raw = dec.decompress(db.cipher.decrypt_bytes(payload), _MAX_SHARED_CACHE_RAW_BYTES + 1)
+        if len(raw) > _MAX_SHARED_CACHE_RAW_BYTES or not dec.eof or dec.unconsumed_tail:
+            return None
         obj = json.loads(raw.decode("utf-8"))
     except Exception:
         return None
@@ -655,6 +1346,11 @@ def _shared_cache_read_sync(key_hex: str, now_ts: float) -> Optional[Tuple[float
 def _shared_cache_write_sync(key_hex: str, ts: float, store_ttl: float, fr_res: Dict[str, Any]) -> None:
     try:
         raw = json.dumps(fr_res, ensure_ascii=False, separators=(",", ":"), default=str).encode("utf-8")
+        if len(raw) > _MAX_SHARED_CACHE_RAW_BYTES:
+            return
+        max_rows = _get_query_cache_limits()[1]
+        if max_rows > 0 and _count_cache_rows(fr_res) > max_rows:
+            return
         compressed = zlib.compress(raw, 1)
         if len(compressed) > _MAX_SHARED_CACHE_BLOB_BYTES:
             return
@@ -725,56 +1421,65 @@ async def _fetch_live_deduped(
     use_shared_cache: bool = False,
     skip_cache_read: bool = False,
     live_block_reason: str = "",
+    up_state: Optional[Dict[str, Any]] = None,
 ) -> Tuple[Dict[str, Any], bool]:
     """带缓存与并发单飞（in-flight 合并）的底层取数：支持跨 worker 加密共享缓存与有限陈旧秒回后台刷新（SWR）。"""
     now = time.time()
     shared_hex = _shared_cache_key_hex(cache_key) if use_shared_cache else ""
-    if not skip_cache_read:
-        if cache_ttl > 0 and cache_key in _query_cache:
-            ts, cached_res = _query_cache[cache_key]
-            if now - ts < cache_ttl:
-                _query_cache_lru[cache_key] = now
-                return cached_res, True
-            if stale_ttl > 0 and now - ts < cache_ttl + stale_ttl:
-                _query_cache_lru[cache_key] = now
-                _kick_swr_refresh(cache_key, cache_ttl, stale_ttl, sem, fetch_fn, timeout_seconds, user_id, per_user_limit, use_shared_cache)
-                return _stale_envelope(cached_res, ts), True
-            _query_cache.pop(cache_key, None)
-            _query_cache_lru.pop(cache_key, None)
-            _query_cache_meta.pop(cache_key, None)
-        if shared_hex and cache_ttl > 0:
-            try:
-                s_entry = await asyncio.wait_for(
-                    asyncio.to_thread(_shared_cache_read_sync, shared_hex, now),
-                    timeout=1.5,
-                )
-            except Exception:
-                s_entry = None
-            if s_entry is not None:
-                s_ts, s_obj = s_entry
-                if now - s_ts < cache_ttl:
-                    _put_query_cache(cache_key, now, s_obj, cache_ttl)
-                    _query_cache[cache_key] = (s_ts, s_obj)
-                    _query_cache_lru[cache_key] = now
-                    return s_obj, True
-                if stale_ttl > 0 and now - s_ts < cache_ttl + stale_ttl:
-                    _put_query_cache(cache_key, now, s_obj, cache_ttl)
-                    _query_cache[cache_key] = (s_ts, s_obj)
-                    _query_cache_lru[cache_key] = now
-                    _kick_swr_refresh(cache_key, cache_ttl, stale_ttl, sem, fetch_fn, timeout_seconds, user_id, per_user_limit, use_shared_cache)
-                    return _stale_envelope(s_obj, s_ts), True
-
-    if live_block_reason:
-        raise HTTPException(status_code=400, detail=live_block_reason)
+    if not skip_cache_read and cache_ttl > 0 and cache_key in _query_cache:
+        ts, cached_res = _query_cache[cache_key]
+        if now - ts < cache_ttl:
+            _query_cache_lru[cache_key] = now
+            return cached_res, True
+        if stale_ttl > 0 and now - ts < cache_ttl + stale_ttl:
+            _query_cache_lru[cache_key] = now
+            _kick_swr_refresh(cache_key, cache_ttl, stale_ttl, sem, fetch_fn, timeout_seconds, user_id, per_user_limit, use_shared_cache)
+            return _stale_envelope(cached_res, ts), True
+        _query_cache.pop(cache_key, None)
+        _query_cache_lru.pop(cache_key, None)
+        _query_cache_meta.pop(cache_key, None)
 
     existing = _inflight_queries.get(cache_key)
-    if existing is not None:
+    if existing is not None and not existing.done():
         return await asyncio.shield(existing), True
 
     user_sem = _get_user_semaphore(user_id, per_user_limit) if user_id else None
     t_run0 = time.monotonic()
+    st_up = up_state if up_state is not None else {"started": False}
+    run_meta: Dict[str, Any] = {"cache_hit": False, "kick_swr": False}
 
     async def _run():
+        if not skip_cache_read and cache_ttl > 0 and cache_key in _query_cache:
+            l_ts, l_obj = _query_cache[cache_key]
+            if time.time() - l_ts < cache_ttl:
+                _query_cache_lru[cache_key] = time.time()
+                run_meta["cache_hit"] = True
+                return l_obj
+        if shared_hex and cache_ttl > 0 and not skip_cache_read:
+            try:
+                s_entry = await asyncio.wait_for(
+                    asyncio.to_thread(_shared_cache_read_sync, shared_hex, time.time()),
+                    timeout=1.5,
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                s_entry = None
+            if s_entry is not None:
+                s_ts, s_obj = s_entry
+                now_s = time.time()
+                if now_s - s_ts < cache_ttl:
+                    _put_query_cache(cache_key, s_ts, s_obj, cache_ttl)
+                    run_meta["cache_hit"] = True
+                    return s_obj
+                if stale_ttl > 0 and now_s - s_ts < cache_ttl + stale_ttl:
+                    _put_query_cache(cache_key, s_ts, s_obj, cache_ttl)
+                    run_meta["cache_hit"] = True
+                    run_meta["kick_swr"] = True
+                    return _stale_envelope(s_obj, s_ts)
+        if live_block_reason:
+            raise HTTPException(status_code=400, detail=live_block_reason)
+
         async def _guarded_fetch():
             settings_live = db.get_settings()
             _guard_live_fetch(settings_live)
@@ -799,6 +1504,7 @@ async def _fetch_live_deduped(
             rem = float(timeout_seconds) - (time.monotonic() - t_run0) if timeout_seconds else None
             if rem is not None and rem <= 0.5:
                 raise asyncio.TimeoutError()
+            st_up["started"] = True
             if rem:
                 return await asyncio.wait_for(_guarded_fetch(), timeout=rem)
             return await _guarded_fetch()
@@ -831,7 +1537,9 @@ async def _fetch_live_deduped(
 
     task.add_done_callback(_cleanup)
     res = await asyncio.shield(task)
-    return res, False
+    if run_meta.get("kick_swr"):
+        _kick_swr_refresh(cache_key, cache_ttl, stale_ttl, sem, fetch_fn, timeout_seconds, user_id, per_user_limit, use_shared_cache)
+    return res, bool(run_meta.get("cache_hit"))
 
 
 _fr_renew_locks: Dict[Tuple[str, str], asyncio.Lock] = {}
@@ -873,8 +1581,12 @@ async def _renew_user_fr_session(token_info: Dict[str, Any], server: Dict[str, A
         sess = db.get_user_fr_session(sid, uid)
 
         if sess and sess.get("fr_auth_token") and sess["fr_auth_token"] != old_tok and not _is_fr_token_jwt_expired(sess["fr_auth_token"]):
-            token_info["fr_auth_token"] = sess["fr_auth_token"]
-            return sess["fr_auth_token"]
+            reused_fr = sess["fr_auth_token"]
+            token_info["fr_auth_token"] = reused_fr
+            t_hash = str(token_info.get("token_hash") or "")
+            if t_hash:
+                await asyncio.to_thread(db.update_token_fr_auth, t_hash, reused_fr)
+            return reused_fr
 
         if not sess or not sess.get("password"):
             await _safe_write_audit({
@@ -911,6 +1623,9 @@ async def _renew_user_fr_session(token_info: Dict[str, Any], server: Dict[str, A
         new_fr = login_res["fr_auth_token"]
         await asyncio.to_thread(db.save_user_fr_session, sid, uid, fr_auth_token=new_fr, username=uname)
         token_info["fr_auth_token"] = new_fr
+        t_hash = str(token_info.get("token_hash") or "")
+        if t_hash:
+            await asyncio.to_thread(db.update_token_fr_auth, t_hash, new_fr)
         await _safe_write_audit({
             "server_id": sid, "user_id": uid, "user_name": token_info.get("user_name", ""),
             "channel": "MCP", "action": "upstream_session_renewed", "target": "fr_session",
@@ -1070,7 +1785,7 @@ async def _get_report_params_cached(
     if not force_refresh:
         inflight = _inflight_param_probes.get(p_key)
         if inflight is not None:
-            info = await asyncio.shield(inflight)
+            info = await asyncio.wait_for(asyncio.shield(inflight), timeout=25.0)
 
             if include_options and p_key in _param_cache_has_dropdown and not (
                 p_key in _param_options_cache and (time.time() - _param_options_cache[p_key][0]) < _PARAM_CACHE_TTL
@@ -1907,12 +2622,18 @@ async def resolve_biz_params(
     - 多选控件值统一转为 JSON 字符串数组，交由 __parameters__ 原生数组传输。
     - expand_all 中的参数（或值设为 __ALL_ITEMS__）展开为全量下拉选项编码数组，一次请求查全部门店逐行数据。
     - 显式空字符串 "" 保留，用于覆盖帆软参数面板默认值。
-    - 参数探测异常时兜底返回原始参数，绝不阻塞正常取数。
+    - 参数探测异常/超时时默认按防误查保护 fail-closed（param_probe_fail_closed_enabled=True）抛 504，避免裸传参数误查全量。
     """
     base_params = {k: v for k, v in (raw_params or {}).items() if v is not None}
     notes: List[str] = []
     if raw_passthrough:
         return base_params, ["原生直传模式（raw_passthrough=True）：参数未经标签/日期/多选改写，按原值通过 __parameters__ 原生提交给帆软"]
+    _fc_ov = _param_probe_fail_closed_override.get()
+    fail_closed = True
+    try:
+        fail_closed = bool(db.get_settings().get("param_probe_fail_closed_enabled", True)) if _fc_ov is None else bool(_fc_ov)
+    except Exception:
+        fail_closed = True if _fc_ov is None else bool(_fc_ov)
     expand_list = [str(x).strip() for x in (expand_all or []) if str(x).strip()]
 
     p_key = (str(server.get("id") or ""), str(token_info.get("user_id") or ""), str(target["entry_id"]))
@@ -1922,11 +2643,35 @@ async def resolve_biz_params(
         info = _param_cache[p_key][1]
     if info is None:
         try:
-            info = await _get_report_params_cached(token_info, server, target, include_options=False)
+            info = await asyncio.wait_for(
+                _get_report_params_cached(token_info, server, target, include_options=False),
+                timeout=25.0,
+            )
         except UpstreamReauthRequiredError:
             raise
+        except HTTPException as exc:
+            if int(getattr(exc, "status_code", 500) or 500) < 500:
+                raise
+            if not fail_closed:
+                return base_params, [f"参数自动探测暂不可用（{str(getattr(exc, 'detail', exc))[:60]}），已按原始参数直传"]
+            raise HTTPException(
+                status_code=504,
+                detail=f"参数探测失败（上游 HTTP {exc.status_code}），已按防误查保护终止，请缩小筛选或稍后重试（已阻止裸传参数查询全量）",
+            ) from exc
+        except (asyncio.TimeoutError, TimeoutError) as exc:
+            if not fail_closed:
+                return base_params, ["参数自动探测超时，已按原始参数直传"]
+            raise HTTPException(
+                status_code=504,
+                detail="参数探测超时，已按防误查保护终止，请缩小筛选或稍后重试（已阻止裸传参数查询全量）",
+            ) from exc
         except Exception as exc:
-            return base_params, [f"参数自动探测暂不可用（{str(exc)[:60]}），已按原始参数直传"]
+            if not fail_closed:
+                return base_params, [f"参数自动探测暂不可用（{str(exc)[:60]}），已按原始参数直传"]
+            raise HTTPException(
+                status_code=504,
+                detail=f"参数探测失败（{str(exc)[:120]}），已按防误查保护终止，请缩小筛选或稍后重试（已阻止裸传参数查询全量）",
+            ) from exc
     if info is None:
         return base_params, notes
 
@@ -2397,17 +3142,29 @@ async def execute_secure_query(
     target = await _require_visible_target(token_info, server, server_id, user_id, user_name, dept_id, entry_id, params, channel, client_ip, user_agent, f"越权取数拦截：entry_id={entry_id} 不在用户【{user_name}】可见目录树中")
 
     caller_had_filters = bool(expand_all) or bool(raw_params and any(v not in (None, "") and v != [] for v in raw_params.values()))
+    fail_closed_probe = False if raw_passthrough else bool(settings.get("param_probe_fail_closed_enabled", True))
     try:
         params, param_notes = await asyncio.wait_for(
             resolve_biz_params(token_info, server, target, params, expand_all=expand_all, raw_passthrough=raw_passthrough),
             timeout=20.0,
         )
-    except asyncio.TimeoutError:
+    except asyncio.TimeoutError as exc:
+        if fail_closed_probe:
+            raise HTTPException(
+                status_code=504,
+                detail="参数探测超时（超过20秒未完成），已按防误查保护终止，请缩小筛选或稍后重试（已阻止裸传参数查询全量）",
+            ) from exc
         params = {k: v for k, v in (params or {}).items() if v is not None}
         param_notes = ["参数解析超过 20 秒未完成（下拉字典加载慢），已按当前参数直接查询模板；若返回 0 行请核对原生面板参数"]
     if not raw_passthrough:
         try:
-            _pinfo_req = await _get_report_params_cached(token_info, server, target, include_options=False)
+            _pinfo_req = None
+            _pkey_req = (str(server.get("id") or ""), str(user_id), str(target["entry_id"]))
+            _cached_p_ent = _param_cache.get(_pkey_req)
+            if _cached_p_ent and isinstance(_cached_p_ent[1], dict):
+                _pinfo_req = _cached_p_ent[1]
+            if _pinfo_req is None:
+                _pinfo_req = await _get_report_params_cached(token_info, server, target, include_options=False)
             _missing_req = []
             _missing_desc = []
             for _mp in (_pinfo_req.get("parameters") or []):
@@ -2512,6 +3269,7 @@ async def execute_secure_query(
         })
 
     q_session_out: Dict[str, Any] = {}
+    up_state_q: Dict[str, Any] = {"started": False}
     _live_budget = max(6.0, total_budget - (time.time() - t0))
     try:
         fr_res, cache_hit = await asyncio.wait_for(
@@ -2538,18 +3296,25 @@ async def execute_secure_query(
                 use_shared_cache=shared_cache_enabled,
                 skip_cache_read=force_refresh,
                 live_block_reason=live_block_reason,
+                up_state=up_state_q,
             ),
             timeout=_live_budget,
         )
     except (asyncio.TimeoutError, TimeoutError):
-        if is_empty_filter_query:
-            db.set_guard_state(_efz_guard_key, "1")
-        msg = (
-            f"查询超时：查询《{target['name']}》超过 {int(total_budget)} 秒预算未完成（WorkBuddy 客户端 60 秒会自动断开，网关已提前主动终止并释放会话，避免无意义等待）。"
-            f"本次参数：{json.dumps(params, ensure_ascii=False)[:200]}。"
-            "请勿原参数反复重试：① 若用户明确给了计划名称、日期、门店等条件，只传用户明确提到的参数缩小范围（严禁把下拉 options 第一个值当默认值传入）；"
-            "② 若已缩到很小范围仍超时，建议改用 export_report 生成原生导出链接给用户下载，或告知用户该模板计算量大。"
-        )
+        if up_state_q.get("started"):
+            if is_empty_filter_query:
+                db.set_guard_state(_efz_guard_key, "1")
+            msg = (
+                f"查询超时：查询《{target['name']}》超过 {int(total_budget)} 秒预算未完成（WorkBuddy 客户端 60 秒会自动断开，网关已提前主动终止并释放会话，避免无意义等待）。"
+                f"本次参数：{json.dumps(params, ensure_ascii=False)[:200]}。"
+                "请勿原参数反复重试：① 若用户明确给了计划名称、日期、门店等条件，只传用户明确提到的参数缩小范围（严禁把下拉 options 第一个值当默认值传入）；"
+                "② 若已缩到很小范围仍超时，建议改用 export_report 生成原生导出链接给用户下载，或告知用户该模板计算量大。"
+            )
+        else:
+            msg = (
+                "网关本地并发槽位排队超时（未向上游发起查询），请稍后重试。"
+                f"查询《{target['name']}》在网关本地并发槽位排队超过 {int(total_budget)} 秒预算，上游未收到请求。"
+            )
         await _audit_failed_q(msg)
         raise HTTPException(status_code=504, detail=msg)
     except FRAuthExpiredError as exc:
@@ -2568,7 +3333,11 @@ async def execute_secure_query(
         raise HTTPException(status_code=502, detail=f"帆软报表取数失败: {exc}")
 
     if q_session_out.get("sid") and not fr_res.get("oversized"):
-        _save_reusable_fr_session(server_id, user_id, target["entry_id"], params, q_session_out.get("sid"))
+        await asyncio.to_thread(
+            _save_reusable_fr_session,
+            server_id, user_id, target["entry_id"], params, q_session_out.get("sid"),
+            server_base=server["base_url"], fr_token=_get_fr_token(token_info),
+        )
 
     if fr_res.get("oversized"):
         raw_size_mb = fr_res.get("raw_size_mb", 0)
@@ -3241,12 +4010,18 @@ async def execute_secure_analysis(
     target = await _require_visible_target(token_info, server, server_id, user_id, user_name, dept_id, entry_id, params, channel, client_ip, user_agent, f"越权分析拦截：entry_id={entry_id} 不在用户【{user_name}】可见目录树中")
 
     caller_had_filters = bool(expand_all) or bool(raw_params and any(v not in (None, "") and v != [] for v in raw_params.values()))
+    fail_closed_probe = False if raw_passthrough else bool(settings.get("param_probe_fail_closed_enabled", True))
     try:
         params, param_notes = await asyncio.wait_for(
             resolve_biz_params(token_info, server, target, params, expand_all=expand_all, raw_passthrough=raw_passthrough),
             timeout=20.0,
         )
-    except asyncio.TimeoutError:
+    except asyncio.TimeoutError as exc:
+        if fail_closed_probe:
+            raise HTTPException(
+                status_code=504,
+                detail="参数探测超时（超过20秒未完成），已按防误查保护终止，请缩小筛选或稍后重试（已阻止裸传参数查询全量）",
+            ) from exc
         params = {k: v for k, v in (params or {}).items() if v is not None}
         param_notes = ["参数解析超过 20 秒未完成，已按当前参数直接分析查询"]
     cache_ttl = int(settings.get("cache_ttl_seconds", 300))
@@ -3263,7 +4038,7 @@ async def execute_secure_analysis(
     sem = _get_concurrency_semaphore(int(settings.get("max_concurrent_queries", 24)))
     a_session_out: Dict[str, Any] = {}
     try:
-        _abudget_total = max(10.0, min(50.0, float(settings.get("query_total_timeout_seconds", 42) or 42)))
+        _abudget_total = max(5.0, min(120.0, float(settings.get("query_total_timeout_seconds", 42) or 42)))
         _abudget = max(6.0, _abudget_total - (time.time() - t0))
         fr_res, cache_hit = await asyncio.wait_for(
             _fetch_live_deduped(
@@ -3303,7 +4078,11 @@ async def execute_secure_analysis(
         raise HTTPException(status_code=502, detail=f"帆软报表取数失败: {exc}")
 
     if a_session_out.get("sid") and not fr_res.get("oversized"):
-        _save_reusable_fr_session(server_id, user_id, target["entry_id"], params, a_session_out.get("sid"))
+        await asyncio.to_thread(
+            _save_reusable_fr_session,
+            server_id, user_id, target["entry_id"], params, a_session_out.get("sid"),
+            server_base=server["base_url"], fr_token=_get_fr_token(token_info),
+        )
 
     if fr_res.get("oversized"):
         raw_size_mb = fr_res.get("raw_size_mb", 0)
@@ -3585,7 +4364,7 @@ async def authorize_export_link_secure(
     _qs_params = {k: ("__ALL_ITEMS__" if isinstance(v, list) and len(v) > 100 else v) for k, v in params.items()}
     qs_extra = ("&" + urllib.parse.urlencode(_qs_params, doseq=True)) if _qs_params else ""
     export_url = f"{base_prefix}/api/v1/export/{target['entry_id']}?format={fmt}{qs_extra}"
-    if prefetch and (target.get("report_type") or "cpt").lower() == "cpt":
+    if prefetch and settings.get("export_prefetch_enabled", True) and (target.get("report_type") or "cpt").lower() == "cpt":
         try:
             _schedule_export_prefetch(token_info, target, params, "csv" if str(fmt).strip().lower() == "csv" else "excel")
         except Exception:
@@ -3685,10 +4464,14 @@ async def prepare_export_excel_stream_secure(
 
     expand_raw = params.pop("__expand_all__", "")
     expand_list = [x.strip() for x in str(expand_raw).split(",") if x.strip()] if expand_raw else None
-    params, _exp_notes = await resolve_biz_params(token_info, server, target, params, expand_all=expand_list)
+    _fc_tok = _param_probe_fail_closed_override.set(False)
+    try:
+        params, _exp_notes = await resolve_biz_params(token_info, server, target, params, expand_all=expand_list)
+    finally:
+        _param_probe_fail_closed_override.reset(_fc_tok)
     cache_key = _export_cache_key(token_info, target["entry_id"], fmt_norm, extype, params)
 
-    def _cached_stream_gen(fn_c: str, data_c: bytes) -> AsyncIterator[bytes]:
+    def _cached_stream_gen(fn_c: str, data_c: bytes, cross_worker: bool = False) -> AsyncIterator[bytes]:
         async def _gen() -> AsyncIterator[bytes]:
             try:
                 mv = memoryview(data_c)
@@ -3697,17 +4480,18 @@ async def prepare_export_excel_stream_secure(
             finally:
                 elapsed_ms = int((time.time() - t0) * 1000)
                 size_mb = round(len(data_c) / (1024 * 1024), 3)
+                hit_txt = "命中导出结果缓存（跨worker共享）" if cross_worker else "命中导出结果缓存：同人同参数 4 分钟内复用/预生成合并"
                 try:
                     await _run_audit_db(db.update_audit_detail,
                         audit_id,
-                        f"原生流式 {fmt_norm.upper()} 导出完成【{fn_c}】（命中导出结果缓存：同人同参数 4 分钟内复用/预生成合并，跳过帆软重算；{len(data_c)} bytes / {size_mb} MB）",
+                        f"原生流式 {fmt_norm.upper()} 导出完成【{fn_c}】（{hit_txt}，跳过帆软重算；{len(data_c)} bytes / {size_mb} MB）",
                         elapsed_ms,
                     )
                 except Exception:
                     pass
         return _gen()
 
-    cached_hit = _export_cache_get(cache_key)
+    cached_hit = await _export_cache_get_async(cache_key)
     if cached_hit is not None:
         cfn, cmt, cdata = cached_hit
         return cfn, cmt, _cached_stream_gen(cfn, cdata), audit_id
@@ -3718,18 +4502,47 @@ async def prepare_export_excel_stream_secure(
             await asyncio.wait_for(asyncio.shield(inflight_task), timeout=max(5.0, timeout_seconds + 10.0))
         except Exception:
             pass
-        cached_hit = _export_cache_get(cache_key)
+        cached_hit = await _export_cache_get_async(cache_key)
         if cached_hit is not None:
             cfn, cmt, cdata = cached_hit
             return cfn, cmt, _cached_stream_gen(cfn, cdata), audit_id
 
+    lease_key = _export_lease_key(cache_key)
+    lease_token = ""
+    if lease_key:
+        lease_token, peer_hit = await _export_lease_acquire_or_wait_peer(cache_key, lease_key)
+        if peer_hit is not None:
+            cfn, cmt, cdata = peer_hit
+            return cfn, cmt, _cached_stream_gen(cfn, cdata, True), audit_id
+        if not lease_token:
+            lease_token = ""
+
     export_sem = _get_export_semaphore(int(settings.get("max_concurrent_exports", 12)))
-    await export_sem.acquire()
+    hb = _ExportLeaseHeartbeat(lease_key, lease_token) if (lease_key and lease_token) else None
+    stream_st: Dict[str, Any] = {
+        "sem": export_sem,
+        "sem_held": False,
+        "lease_key": lease_key if lease_token else "",
+        "lease_token": lease_token,
+        "hb": hb,
+        "inner_gen": None,
+        "closed": False,
+        "started": False,
+        "cleanup_lock": threading.Lock(),
+    }
     handed_off = False
     try:
+        if hb is not None:
+            await hb.start()
+        try:
+            await asyncio.wait_for(export_sem.acquire(), timeout=max(0.05, float(_EXPORT_QUEUE_TIMEOUT or 30.0)))
+        except (asyncio.TimeoutError, TimeoutError) as exc:
+            raise HTTPException(status_code=503, detail="导出并发槽位排队超时，当前导出任务繁忙，请稍后重试") from exc
+        stream_st["sem_held"] = True
         filename, media_type, inner_gen, source_tag, stage_timings = await _open_export_stream_smart(
             token_info, server, server_id, target, params, extype, timeout_seconds, fmt_norm
         )
+        stream_st["inner_gen"] = inner_gen
         handed_off = True
     except FRAuthExpiredError as exc:
         raise HTTPException(status_code=401, detail=str(exc)) from exc
@@ -3737,11 +4550,13 @@ async def prepare_export_excel_stream_secure(
         raise HTTPException(status_code=_fr_error_status(exc), detail=str(exc)) from exc
     except HTTPException:
         raise
+    except asyncio.CancelledError:
+        raise
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"流式导出 Excel 失败: {exc}") from exc
     finally:
         if not handed_off:
-            export_sem.release()
+            _export_stream_cleanup_resources(stream_st)
 
     def _timing_suffix() -> str:
         lab_map = [("view_ms", "打开报表"), ("dialog_ms", "提交参数"), ("check_ms", "导出登记"), ("first_byte_ms", "首字节"), ("stream_ms", "流下载"), ("mask_ms", "字段脱敏"), ("stamp_ms", "水印写入")]
@@ -3752,8 +4567,18 @@ async def prepare_export_excel_stream_secure(
     async def _tracked_stream() -> AsyncIterator[bytes]:
         total_bytes = 0
         finished = False
+        it = inner_gen.__aiter__()
+        idle_to = max(0.05, float(_EXPORT_STREAM_IDLE_TIMEOUT or 60.0))
         try:
-            async for chunk in inner_gen:
+            while True:
+                try:
+                    ok, chunk = await asyncio.wait_for(_export_next_item(it), timeout=idle_to)
+                except (asyncio.TimeoutError, TimeoutError) as exc:
+                    raise HTTPException(status_code=504, detail="上游导出流数据空闲超时，已主动关闭连接并释放导出资源") from exc
+                if not ok:
+                    break
+                if hb is not None and hb.state.get("lost"):
+                    raise HTTPException(status_code=503, detail="导出任务租约已失效，已安全中止本次导出")
                 total_bytes += len(chunk)
                 yield chunk
             finished = True
@@ -3785,19 +4610,38 @@ async def prepare_export_excel_stream_secure(
         tracked = _tracked_stream()
         try:
             if fmt_norm != "excel":
-                if mask_export_on and mask_rules:
-                    async for chunk in mask_csv_chunks_stream(tracked, mask_rules, True):
-                        yield chunk
-                else:
-                    async for chunk in tracked:
-                        yield chunk
+                chunks_hold: List[bytes] = []
+                hold_bytes = 0
+                can_cache = True
+                csv_completed = False
+                csv_iter: AsyncIterator[bytes] = (
+                    mask_csv_chunks_stream(tracked, mask_rules, True)
+                    if mask_export_on and mask_rules
+                    else tracked
+                )
+                async for chunk in csv_iter:
+                    if can_cache:
+                        if (hb is None or not hb.state.get("lost")) and hold_bytes + len(chunk) <= _EXPORT_RESULT_CACHE_MAX_BYTES:
+                            chunks_hold.append(chunk)
+                            hold_bytes += len(chunk)
+                        else:
+                            can_cache = False
+                            chunks_hold = []
+                    yield chunk
+                csv_completed = True
+                if csv_completed and can_cache and (hb is None or not hb.state.get("lost")):
+                    try:
+                        data_all = b"".join(chunks_hold)
+                        await _export_cache_put_async(cache_key, filename, media_type, data_all)
+                    except Exception:
+                        pass
                 return
             spool = tempfile.SpooledTemporaryFile(max_size=64 * 1024 * 1024)
             async for chunk in tracked:
-                spool.write(chunk)
+                await asyncio.to_thread(spool.write, chunk)
 
             spool.seek(0)
-            raw_b = spool.read()
+            raw_b = await asyncio.to_thread(spool.read)
             mask_cells = 0
             do_mask = bool(mask_export_on and mask_rules)
             wm_text = build_export_watermark_text(user_id, user_name)
@@ -3821,8 +4665,8 @@ async def prepare_export_excel_stream_secure(
             stage_timings["mask_cells"] = mask_cells
             try:
                 stage_timings["stamp_ms"] = _proc_ms
-                if len(stamped) <= _EXPORT_RESULT_CACHE_MAX_BYTES:
-                    _export_cache_put(cache_key, filename, media_type, stamped)
+                if (hb is None or not hb.state.get("lost")) and len(stamped) <= _EXPORT_RESULT_CACHE_MAX_BYTES:
+                    await _export_cache_put_async(cache_key, filename, media_type, stamped)
                 mc_note = f"，字段脱敏 {mask_cells} 格" if mask_export_on and mask_rules else ""
                 await _run_audit_db(db.update_audit_detail,
                     audit_id,
@@ -3842,10 +4686,12 @@ async def prepare_export_excel_stream_secure(
                     pass
             finally:
                 if spool is not None:
-                    spool.close()
-                export_sem.release()
+                    try:
+                        await asyncio.to_thread(spool.close)
+                    except Exception:
+                        pass
 
-    return filename, media_type, _stamped_native_stream(), audit_id
+    return filename, media_type, _ManagedExportStream(_stamped_native_stream(), stream_st), audit_id
 
 
 __all__ = [

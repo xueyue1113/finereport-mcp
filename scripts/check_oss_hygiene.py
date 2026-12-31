@@ -177,17 +177,72 @@ def _extract_inline_scripts(html: str) -> List[str]:
     return blocks
 
 
+def _resolve_local_static_asset(ref: str, index_html: Path) -> Path | None:
+    clean = str(ref or "").split("?", 1)[0].split("#", 1)[0].strip()
+    if not clean or re.match(r"^https?://", clean, re.IGNORECASE):
+        return None
+    static_root = (ROOT / "static").resolve()
+    candidate = (ROOT / clean.lstrip("/")) if clean.startswith("/") else (index_html.parent / clean)
+    resolved = candidate.resolve()
+    try:
+        resolved.relative_to(static_root)
+    except ValueError:
+        return None
+    return resolved
+
+
 def check_index_html() -> Tuple[List[str], str]:
-    """Verify SETTINGS_SCHEMA IDs exist in DOM and syntax-check inline JS with node."""
+    """Verify SETTINGS_SCHEMA IDs exist in DOM and syntax-check inline and local external JS with node."""
     errors: List[str] = []
     index_html = ROOT / "static" / "index.html"
     if not index_html.is_file():
         return ["static/index.html not found"], "missing"
     html = index_html.read_text(encoding="utf-8")
 
+    script_units: List[Tuple[str, str]] = [
+        (f"inline script #{idx}", body) for idx, body in enumerate(_extract_inline_scripts(html))
+    ]
+    for m in re.finditer(r"<script\b([^>]*)>(.*?)</script>", html, re.IGNORECASE | re.DOTALL):
+        attrs = m.group(1) or ""
+        src_match = re.search(r"\bsrc\s*=\s*['\"]([^'\"]+)['\"]", attrs, re.IGNORECASE)
+        if not src_match:
+            continue
+        type_match = re.search(r"\btype\s*=\s*['\"]([^'\"]+)['\"]", attrs, re.IGNORECASE)
+        if type_match and type_match.group(1).strip().lower() not in ("text/javascript", "application/javascript", "module"):
+            continue
+        src_ref = src_match.group(1)
+        if re.match(r"^https?://", src_ref, re.IGNORECASE):
+            continue
+        js_path = _resolve_local_static_asset(src_ref, index_html)
+        if js_path is None or not js_path.is_file():
+            errors.append(f"static/index.html: local external script {src_ref!r} missing or outside static/")
+            continue
+        script_units.append((src_ref, js_path.read_text(encoding="utf-8")))
+
+    css_links: List[str] = []
+    for m in re.finditer(r"<link\b([^>]*)>", html, re.IGNORECASE):
+        attrs = m.group(1) or ""
+        rel_match = re.search(r"\brel\s*=\s*['\"]stylesheet['\"]", attrs, re.IGNORECASE)
+        href_match = re.search(r"\bhref\s*=\s*['\"]([^'\"]+)['\"]", attrs, re.IGNORECASE)
+        if not rel_match or not href_match:
+            continue
+        href_ref = href_match.group(1)
+        if re.match(r"^https?://", href_ref, re.IGNORECASE):
+            continue
+        css_path = _resolve_local_static_asset(href_ref, index_html)
+        if css_path is None or not css_path.is_file():
+            errors.append(f"static/index.html: local stylesheet {href_ref!r} missing or outside static/")
+            continue
+        css_links.append(href_ref)
+
     schema_match = re.search(r"const\s+SETTINGS_SCHEMA\s*=\s*\[(.*?)\];", html, re.DOTALL)
     if not schema_match:
-        errors.append("static/index.html: SETTINGS_SCHEMA definition not found")
+        for _, body in script_units:
+            schema_match = re.search(r"const\s+SETTINGS_SCHEMA\s*=\s*\[(.*?)\];", body, re.DOTALL)
+            if schema_match:
+                break
+    if not schema_match:
+        errors.append("static/index.html (or local JS): SETTINGS_SCHEMA definition not found")
         schema_count = 0
     else:
         schema_ids = re.findall(r"""\bid\s*:\s*['"](cfg-[^'"]+)['"]""", schema_match.group(1))
@@ -201,15 +256,14 @@ def check_index_html() -> Tuple[List[str], str]:
     node_bin = shutil.which("node")
     node_status = "skipped (node not in PATH)"
     if node_bin:
-        blocks = _extract_inline_scripts(html)
-        if not blocks:
-            errors.append("static/index.html: no inline <script> blocks found")
+        if not script_units:
+            errors.append("static/index.html: no inline or local external <script> found")
             node_status = "no scripts"
         else:
             node_ok = True
             with tempfile.TemporaryDirectory() as tmpdir:
-                for idx, body in enumerate(blocks):
-                    js_file = Path(tmpdir) / f"inline_{idx}.js"
+                for idx, (label, body) in enumerate(script_units):
+                    js_file = Path(tmpdir) / f"script_unit_{idx}.js"
                     js_file.write_text(body, encoding="utf-8")
                     proc = subprocess.run(
                         [node_bin, "--check", str(js_file)],
@@ -220,10 +274,10 @@ def check_index_html() -> Tuple[List[str], str]:
                     if proc.returncode != 0:
                         node_ok = False
                         detail = (proc.stderr or proc.stdout).strip()
-                        errors.append(f"static/index.html inline script #{idx} failed node --check: {detail}")
-            node_status = f"ok ({len(blocks)} script block(s))" if node_ok else "failed"
+                        errors.append(f"{label} failed node --check: {detail}")
+            node_status = f"ok ({len(script_units)} script file(s))" if node_ok else "failed"
 
-    return errors, f"schema_ids={schema_count}, node_check={node_status}"
+    return errors, f"schema_ids={schema_count}, css_links={len(css_links)}, node_check={node_status}"
 
 
 def check_mcp_contract() -> Tuple[List[str], str]:

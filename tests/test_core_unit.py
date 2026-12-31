@@ -253,10 +253,10 @@ def test_2_cpt_structuring_and_post_masking() -> None:
     pipeline._tree_cache.clear()
     pipeline._query_cache.clear()
 
-    orig_mask_st2 = {k: gw_main.db.get_settings().get(k) for k in ("field_mask_enabled", "mask_field_rules")}
+    orig_mask_st2 = {k: gw_main.db.get_settings().get(k) for k in ("field_mask_enabled", "mask_field_rules", "param_probe_fail_closed_enabled")}
     cost_rule = {"enabled": True, "name": "成本规则", "keywords": ["成本"], "mode": "full"}
     try:
-        gw_main.db.update_settings({"field_mask_enabled": True, "mask_field_rules": list(DEFAULT_MASK_RULES) + [cost_rule]})
+        gw_main.db.update_settings({"field_mask_enabled": True, "param_probe_fail_closed_enabled": False, "mask_field_rules": list(DEFAULT_MASK_RULES) + [cost_rule]})
         tok_info = gw_main.db.get_token("frmcp_unit_raw_gateway_secret_value_XYZ")
         res = asyncio.run(pipeline.execute_secure_query(tok_info, "cpt-unit-1", {}, channel="REST"))
         res_ds = res["datasets"][0]
@@ -686,9 +686,9 @@ async def test_large_cpt_full_summary_and_analyze(client: httpx.AsyncClient, usr
     pipeline._tree_cache.clear()
     pipeline._query_cache.clear()
     orig_max_rows = db.get_settings().get("max_rows_limit", 200)
-    orig_mask_st8 = {k: db.get_settings().get(k) for k in ("field_mask_enabled", "mask_field_rules")}
+    orig_mask_st8 = {k: db.get_settings().get(k) for k in ("field_mask_enabled", "mask_field_rules", "param_probe_fail_closed_enabled")}
     cost_rule8 = {"enabled": True, "name": "成本规则", "keywords": ["成本"], "mode": "full"}
-    db.update_settings({"max_rows_limit": 200, "cache_ttl_seconds": 120, "field_mask_enabled": True, "mask_field_rules": list(DEFAULT_MASK_RULES) + [cost_rule8]})
+    db.update_settings({"max_rows_limit": 200, "cache_ttl_seconds": 120, "param_probe_fail_closed_enabled": False, "field_mask_enabled": True, "mask_field_rules": list(DEFAULT_MASK_RULES) + [cost_rule8]})
     try:
         tok_info = db.get_token("frmcp_unit_user_token")
         assert tok_info is not None
@@ -852,7 +852,7 @@ async def test_streaming_export_and_oom_guard(client: httpx.AsyncClient, usr_hdr
         db.update_settings({"audit_queue_healthy": False, "fail_closed_enabled": True})
         r_503 = await client.get(f"/api/v1/export/{entry_id}", headers=usr_hdr)
         assert r_503.status_code == 503, f"Expected 503 Fail-Closed on export, got {r_503.status_code}"
-        db.update_settings({"audit_queue_healthy": True})
+        db.update_settings({"audit_queue_healthy": True, "param_probe_fail_closed_enabled": False})
 
         tok_info = db.get_token("frmcp_unit_user_token")
         assert tok_info is not None
@@ -869,7 +869,7 @@ async def test_streaming_export_and_oom_guard(client: httpx.AsyncClient, usr_hdr
         pipeline.fetch_user_reports = orig_fetch
         pipeline.open_native_excel_export_stream = orig_stream
         pipeline.query_report_live = orig_query
-        db.update_settings({"audit_queue_healthy": True})
+        db.update_settings({"audit_queue_healthy": True, "param_probe_fail_closed_enabled": True})
         pipeline._tree_cache.clear()
         pipeline._query_cache.clear()
 
@@ -918,7 +918,12 @@ def run() -> None:
     asyncio.run(test_45_round3_pool_json_cache_and_budget())
     asyncio.run(test_46_masking_and_audit_categories())
     asyncio.run(test_47_round4_p0_mask_perf())
-    print("\nALL 47 OFFLINE CORE UNIT TEST GROUPS PASSED!")
+    asyncio.run(test_48_audit_perf_and_new_settings())
+    asyncio.run(test_49_all_deferred_security_perf_hardening())
+    asyncio.run(test_50_deep_concurrency_and_contract_regressions())
+    asyncio.run(test_51_audit_page_and_perf_regressions())
+    asyncio.run(test_52_settings_lock_retention_tz_and_csv_lease())
+    print("\nALL 52 OFFLINE CORE UNIT TEST GROUPS PASSED!")
 
 
 async def test_10_three_tier_roles_and_security_migration() -> None:
@@ -1157,6 +1162,7 @@ async def test_12_oauth_authorization_code_pkce() -> None:
     import finereport_mcp.mcp_server as mcp_srv
 
     print("=== [12/12] WorkBuddy OAuth 2.1 Authorization Code + PKCE 全流程 ===")
+    import re
     db = gw_main.db
     orig_login = oauth_mod.login_finereport
     login_calls = {"n": 0}
@@ -1219,17 +1225,30 @@ async def test_12_oauth_authorization_code_pkce() -> None:
 
             form_ok = {**form, "password": "right-oauth-pass"}
             r_ok1 = await client.post("/oauth/authorize", data=form_ok)
-            assert r_ok1.status_code == 302, r_ok1.text
-            loc1 = r_ok1.headers["location"]
+            assert r_ok1.status_code == 200 and 'name="consent_token"' in r_ok1.text, (r_ok1.status_code, r_ok1.text[:200])
+            assert "right-oauth-pass" not in r_ok1.text, "确认页泄露明文密码"
+            ct1 = re.search(r'name="consent_token"\s+value="([^"]+)"', r_ok1.text).group(1)
+
+            r_csrf_bad = await client.post("/oauth/consent", data={"consent_token": ct1, "action": "approve"}, headers={"Origin": "http://evil.example.com"})
+            assert r_csrf_bad.status_code == 403 and r_csrf_bad.headers.get("location") is None
+
+            r_approve1 = await client.post("/oauth/consent", data={"consent_token": ct1, "action": "approve"}, headers={"Origin": str(client.base_url).rstrip("/")})
+            assert r_approve1.status_code == 302, r_approve1.text[:200]
+            loc1 = r_approve1.headers["location"]
             assert loc1.startswith(ru_loop + "?"), loc1
             q1 = urllib.parse.parse_qs(urllib.parse.urlparse(loc1).query)
             code1 = q1["code"][0]
             assert q1["state"][0] == "state_xyz_1"
             logins_after_first = login_calls["n"]
 
-            r_ok2 = await client.post("/oauth/authorize", data=form_ok)
-            code2 = urllib.parse.parse_qs(urllib.parse.urlparse(r_ok2.headers["location"]).query)["code"][0]
-            assert code2 == code1 and login_calls["n"] == logins_after_first, "授权请求幂等失效"
+            r_dup = await client.post("/oauth/consent", data={"consent_token": ct1, "action": "approve"})
+            assert r_dup.status_code == 302 and r_dup.headers["location"] == loc1, "同一确认票据重复提交应幂等"
+            assert login_calls["n"] == logins_after_first, "确认页重复提交不应重复登录帆软"
+
+            r_deny_pg = await client.post("/oauth/authorize", data=form_ok)
+            ct_deny = re.search(r'name="consent_token"\s+value="([^"]+)"', r_deny_pg.text).group(1)
+            r_deny = await client.post("/oauth/consent", data={"consent_token": ct_deny, "action": "deny"})
+            assert r_deny.status_code == 302 and "error=access_denied" in r_deny.headers["location"] and "code=" not in r_deny.headers["location"]
 
             tok_ep = as_meta["token_endpoint"]
             bad_pkce = await client.post(tok_ep, data={
@@ -1273,9 +1292,12 @@ async def test_12_oauth_authorization_code_pkce() -> None:
             assert new_access != access_tok
             info_new = db.get_token(new_access)
             assert info_new["is_admin"] is True, "refresh 后未按最新 admin_users 重算角色"
+            assert info_new["revoked"] is False
+            assert db.get_token(access_tok)["revoked"] is True, "refresh 轮换后旧 access token 应被吊销"
 
             r_old_ref = await client.post(tok_ep, data={"grant_type": "refresh_token", "refresh_token": refresh_tok, "client_id": cid})
             assert r_old_ref.status_code == 400
+            assert db.get_token(new_access)["revoked"] is False, "旧 refresh 重放不应误吊销新轮换出的 access token"
 
             rows_oauth = sqlite3.connect(_TMP_DB).execute(
                 "SELECT action FROM unified_report_audit WHERE channel='OAUTH_AUTH' AND user_id='oauth_demo_user'"
@@ -3913,7 +3935,7 @@ async def test_32_updater_module_and_api_guards() -> None:
             pass
 
         def _fake_get_json(_url):
-            return {"version": "1.1", "download_url": "/rel/p.tar.gz", "notes": "新增导出优化\n修复慢查询"}
+            return {"version": "1.1", "download_url": "/rel/p.tar.gz", "sha256": "a" * 64, "notes": "新增导出优化\n修复慢查询"}
         updater._http_get_json = _fake_get_json
         chk = await updater.check_for_updates("https://example.com/rel/manifest.json")
         assert chk["has_update"] is True and chk["latest_version"] == "1.1"
@@ -6014,7 +6036,1314 @@ async def test_47_round4_p0_mask_perf() -> None:
         db.update_settings({"field_mask_enabled": orig_settings.get("field_mask_enabled", True), "mask_field_rules": orig_settings.get("mask_field_rules", [])})
         db.revoke_token(tb_tok)
 
-    print("PASS: 47 Round4 P0多Worker实时一致性/sharedStrings擦除/单遍XLSX/工具栏脱敏Fail-Closed/审计脱敏与索引/正则流式CSV 全部通过")
+    web_tok = "frmcp_test47_web_proxy_renew"
+    sid = (db.get_default_server() or {}).get("id", "default")
+    iso_tok = "frmcp_test47_other_mcp_iso"
+    db.save_token(web_tok, {"user_id": "u47_web", "user_name": "门户47", "roles": ["user"]}, server_id=sid, ttl_hours=1, fr_auth_token="fr_expired_47")
+    db.save_token(iso_tok, {"user_id": "u47_web", "user_name": "门户47", "roles": ["user"]}, server_id=sid, ttl_hours=1, fr_auth_token="fr_other_iso_47")
+    db.save_user_fr_session(sid, "u47_web", fr_auth_token="fr_fresh_47", password="pw47", username="u47_web")
+
+    class _MockRenewProxyClient:
+        def __init__(self):
+            self.seen_tokens = []
+
+        async def request(self, method, url, headers=None, content=None):
+            auth = (headers or {}).get("Authorization", "")
+            self.seen_tokens.append(auth)
+            if "fr_expired_47" in auth:
+                return httpx.Response(302, headers={"location": "http://127.0.0.1:8075/webroot/decision/login?origin=abc"})
+            return httpx.Response(200, content=b"<html>REPORT_OK_47</html>", headers={"content-type": "text/html; charset=utf-8"})
+
+    mock_renew_cli = _MockRenewProxyClient()
+    orig_client2 = gw_main._proxy_client
+    gw_main._proxy_client = mock_renew_cli
+    try:
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=gw_main.app), base_url="http://test") as cli:
+            r_view = await cli.get("/webroot/decision/v10/entry/access/cpt_47_ok", cookies={"fr_gw_session": web_tok})
+            assert r_view.status_code == 200 and b"REPORT_OK_47" in r_view.content, (r_view.status_code, r_view.text[:200])
+            assert len(mock_renew_cli.seen_tokens) == 2
+            assert db.get_token(web_tok)["fr_auth_token"] == "fr_fresh_47", "门户令牌未同步回写最新帆软票据"
+            assert db.get_token(iso_tok)["fr_auth_token"] == "fr_other_iso_47", "不应串改同账号其他独立令牌"
+    finally:
+        gw_main._proxy_client = orig_client2
+        db.revoke_token(web_tok)
+        db.revoke_token(iso_tok)
+
+    print("PASS: 47 Round4 P0多Worker实时一致性/sharedStrings擦除/单遍XLSX/工具栏脱敏Fail-Closed/审计脱敏与索引/正则流式CSV/门户反代自动续期 全部通过")
+
+
+async def test_48_audit_perf_and_new_settings() -> None:
+    print("=== [48/48] 审计与性能修复：跨任务401重登/reauth全入口一致/CSV Fail-Closed与BOM/长数字精度/5个新设置真实生效 ===")
+    import csv
+    import time
+    import urllib.parse
+    from fastapi import HTTPException
+    from finereport_mcp import pipeline, sanitizer, analytics
+    from finereport_mcp.database import _validate_settings_patch
+    import finereport_mcp.mcp_server as mcp_srv
+
+    db = gw_main.db
+    orig_st48 = {k: db.get_settings().get(k) for k in ("export_prefetch_enabled", "fr_session_reuse_ttl_seconds", "view_ticket_ttl_minutes")}
+    orig_fetch48 = pipeline.fetch_user_reports
+    orig_sched = pipeline._schedule_export_prefetch
+
+    for bad in (
+        {"query_total_timeout_seconds": float("nan")},
+        {"query_total_timeout_seconds": float("inf")},
+        {"field_mask_enabled": "false"},
+        {"rate_limit_per_min": 1.5},
+        {"alert_high_freq_per_5min": "abc"},
+        {"alert_daily_export_rows": -1},
+        {"alert_work_hours": [9]},
+        {"mask_field_rules": "bad"},
+        {"mask_field_rules": [{"enabled": True, "name": "空规则", "keywords": []}]},
+        {"fr_session_reuse_ttl_seconds": 10},
+        {"view_ticket_ttl_minutes": 5},
+    ):
+        try:
+            _validate_settings_patch(bad)
+            raise AssertionError(f"非法配置未被拦截: {bad!r}")
+        except ValueError:
+            pass
+    assert _validate_settings_patch({"mask_field_rules": []}) == {"mask_field_rules": []}
+    ok_v = _validate_settings_patch({"export_prefetch_enabled": False, "fr_session_reuse_ttl_seconds": 120, "view_ticket_ttl_minutes": 90})
+    assert ok_v == {"export_prefetch_enabled": False, "fr_session_reuse_ttl_seconds": 120, "view_ticket_ttl_minutes": 90}
+
+    tok48 = "frmcp_test48_mcp_token"
+    eid48 = "cpt_48_reauth_test"
+    db.save_token(tok48, {"user_id": "u48_audit", "user_name": "审计48", "roles": ["user"]}, server_id="default", ttl_hours=1, fr_auth_token="jwt_48")
+    info48 = db.get_token(tok48)
+    try:
+        db.update_settings({"export_prefetch_enabled": True, "fr_session_reuse_ttl_seconds": 120, "view_ticket_ttl_minutes": 90})
+
+        tok_live48 = "frmcp_test48_wrapper_live_tok"
+        db.save_token(tok_live48, {"user_id": "u48_wrap", "user_name": "子任务48", "roles": ["user"]}, server_id="default", ttl_hours=1, fr_auth_token="jwt_w48")
+        try:
+            async def _raise_child(*_a, **_kw):
+                raise pipeline.UpstreamReauthRequiredError("UPSTREAM_AUTH_EXPIRED: child task reauth test")
+
+            wrapped = mcp_srv._tool_boundary(_raise_child)
+
+            async def _dummy_inner48(scope, receive, send):
+                async def _child_call():
+                    try:
+                        await wrapped()
+                    except Exception:
+                        pass
+                t = asyncio.create_task(_child_call())
+                await t
+                await send({"type": "http.response.start", "status": 200, "headers": [(b"content-type", b"application/json")]})
+                await send({"type": "http.response.body", "body": b'{"jsonrpc":"2.0","id":1,"result":{}}'})
+
+            app48 = mcp_srv._MCPAuthASGIApp(_dummy_inner48)
+            sent48 = []
+            scope48 = {"type": "http", "method": "POST", "path": "/", "headers": [(b"authorization", ("Bearer " + tok_live48).encode()), (b"host", b"testserver")], "client": ("127.0.0.1", 48001)}
+
+            async def _recv48():
+                return {"type": "http.request", "body": b"{}", "more_body": False}
+
+            async def _send48(msg):
+                sent48.append(msg)
+
+            await app48(scope48, _recv48, _send48)
+            st48_list = [m for m in sent48 if m["type"] == "http.response.start"]
+            hd48 = {k.decode(): v.decode() for k, v in st48_list[0]["headers"]}
+            assert st48_list[0]["status"] == 401 and "oauth-protected-resource" in hd48.get("www-authenticate", ""), sent48
+        finally:
+            db.revoke_token(tok_live48)
+
+        transport = httpx.ASGITransport(app=gw_main.app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+            r_me = await client.get("/api/auth/me", headers={"Authorization": "Bearer " + tok48})
+            assert r_me.status_code == 200, r_me.text
+
+        th48 = info48["token_hash"]
+        dl_tk48 = db.cipher.sign_ticket({"e": eid48, "f": "excel", "p": {}, "h": th48}, ttl_seconds=600)
+        db.mark_token_reauth_required(th48, "test48 reauth")
+        try:
+            assert db.is_token_reauth_required(th48) is True
+            try:
+                gw_main._require_download_ticket(dl_tk48, eid48, "excel", {})
+                raise AssertionError("reauth 令牌不应能使用下载 ticket")
+            except HTTPException as exc48:
+                assert exc48.status_code == 401
+            vt48 = db.cipher.sign_ticket({"k": "view", "e": eid48, "h": th48}, ttl_seconds=3600)
+            assert gw_main._resolve_view_ticket_identity(vt48) is None
+            transport = httpx.ASGITransport(app=gw_main.app)
+            async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+                r_me2 = await client.get("/api/auth/me", headers={"Authorization": "Bearer " + tok48})
+                assert r_me2.status_code == 401, r_me2.status_code
+        finally:
+            db.clear_token_reauth_required(th48)
+
+        pv_url48 = mcp_srv._make_preview_url(eid48, {}, {"public_base_url": "http://testserver", "token_info": info48})
+        qs48 = urllib.parse.parse_qs(urllib.parse.urlsplit(pv_url48).query)
+        pay48 = db.cipher.verify_ticket(qs48["vt"][0])
+        exp_left48 = pay48["exp"] - int(time.time())
+        assert 89 * 60 <= exp_left48 <= 91 * 60, exp_left48
+
+        pipeline._save_reusable_fr_session("default", "u48_sess", eid48, {}, "SID48_X")
+        key_sess48 = pipeline._fr_session_state_key("default", "u48_sess", eid48, {})
+        with db._conn() as conn:
+            conn.execute("UPDATE runtime_guard_state SET updated_at=? WHERE guard_key=?", (time.time() - 180, key_sess48))
+            conn.commit()
+        assert pipeline._load_reusable_fr_session("default", "u48_sess", eid48, {}) is None, "180秒前会话在TTL=120下不应再复用"
+        with db._conn() as conn:
+            conn.execute("UPDATE runtime_guard_state SET updated_at=? WHERE guard_key=?", (time.time(), key_sess48))
+            conn.commit()
+        assert pipeline._load_reusable_fr_session("default", "u48_sess", eid48, {}) == "SID48_X"
+        pipeline._drop_reusable_fr_session("default", "u48_sess", eid48, {})
+
+        sched_calls = []
+
+        def _fake_sched48(*_a, **_kw):
+            sched_calls.append(1)
+
+        async def _fetch48(*_a, **_kw):
+            return [{"entry_id": eid48, "name": "设置测试48表", "path": "t48/a.cpt", "report_type": "cpt", "folder": "测试"}]
+
+        pipeline._schedule_export_prefetch = _fake_sched48
+        pipeline.fetch_user_reports = _fetch48
+        pipeline._tree_cache.clear()
+        db.update_settings({"export_prefetch_enabled": True})
+        await pipeline.authorize_export_link_secure(info48, eid48, {}, prefetch=True)
+        assert len(sched_calls) == 1, f"预生成开启时签发链接应调度预生成: {len(sched_calls)}"
+        db.update_settings({"export_prefetch_enabled": False})
+        await pipeline.authorize_export_link_secure(info48, eid48, {}, prefetch=True)
+        assert len(sched_calls) == 1, f"预生成关闭时签发链接不应调度预生成: {len(sched_calls)}"
+        pipeline._schedule_export_prefetch = orig_sched
+
+        raw_csv48 = b"\xef\xbb\xbf" + "手机号,备注\n13812345678,测试\n".encode("utf-8")
+        chunks48 = [raw_csv48[i:i + 1] for i in range(len(raw_csv48))]
+
+        async def _aiter48():
+            for part in chunks48:
+                yield part
+
+        out_csv48 = b"".join([b async for b in sanitizer.mask_csv_chunks_stream(_aiter48(), DEFAULT_MASK_RULES, True)])
+        assert out_csv48.startswith(b"\xef\xbb\xbf") and "138****5678".encode() in out_csv48, out_csv48
+
+        orig_reader48 = csv.reader
+        call_cnt48 = [0]
+
+        def _bad_reader48(*_a, **_kw):
+            call_cnt48[0] += 1
+            if call_cnt48[0] == 2:
+                raise ValueError("mock csv parse failure")
+            return iter([["手机号"]])
+
+        async def _one_csv_chunk():
+            yield "手机号\n13812345678\n".encode("utf-8")
+
+        csv.reader = _bad_reader48
+        leaked_out = []
+        try:
+            try:
+                async for part in sanitizer.mask_csv_chunks_stream(_one_csv_chunk(), DEFAULT_MASK_RULES, True):
+                    leaked_out.append(part)
+                raise AssertionError("CSV 解析异常应 Fail-Closed 抛错")
+            except RuntimeError:
+                pass
+        finally:
+            csv.reader = orig_reader48
+        assert b"13812345678" not in b"".join(leaked_out), "CSV 异常时泄露了未脱敏原文行"
+
+        z_no_xlsx = io.BytesIO()
+        import zipfile as _zf48
+        with _zf48.ZipFile(z_no_xlsx, "w") as zf:
+            zf.writestr("legacy.xls", b"fake-xls-binary")
+        try:
+            sanitizer.transform_xlsx_bytes(z_no_xlsx.getvalue(), DEFAULT_MASK_RULES, True)
+            raise AssertionError("无 xlsx 伪装 zip 应 Fail-Closed 抛错")
+        except ValueError:
+            pass
+
+        id_rows = [{"编号": "110105199003071234"}, {"编号": "110105199003071235"}]
+        d_eq = analytics.analyze_dataset({"name": "id", "columns": ["编号"], "rows": id_rows}, filters=[{"column": "编号", "op": "eq", "value": "110105199003071234"}], mask_enabled=False)
+        assert d_eq["matched_rows"] == 1, d_eq["matched_rows"]
+        d_in = analytics.analyze_dataset({"name": "id", "columns": ["编号"], "rows": id_rows}, filters=[{"column": "编号", "op": "in", "value": ["110105199003071235"]}], mask_enabled=False)
+        assert d_in["matched_rows"] == 1, d_in["matched_rows"]
+
+        db.write_audit({"user_id": "u48_csv_f", "user_name": "公式48", "channel": "MCP", "action": "query", "target": eid48, "detail": "=HYPERLINK(\"http://evil.example\")"})
+        rows_exp = db.query_audit_logs(user="u48_csv_f", limit=10)
+        assert rows_exp, "审计测试行未找到"
+        adm_tok48 = "frmcp_test48_admin_csv"
+        db.save_token(adm_tok48, {"user_id": "adm48csv", "user_name": "管理员48", "roles": ["admin"], "is_admin": True}, server_id="default", ttl_hours=1, fr_auth_token="jwt_a48")
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=gw_main.app), base_url="http://testserver") as client:
+            r_csv48 = await client.get("/api/audit/export", params={"user": "u48_csv_f"}, headers={"Authorization": "Bearer " + adm_tok48})
+            assert r_csv48.status_code == 200
+            txt48 = r_csv48.content.decode("utf-8-sig")
+            assert "'=HYPERLINK" in txt48 and "\n=HYPERLINK" not in txt48, txt48[-500:]
+        db.revoke_token(adm_tok48)
+    finally:
+        pipeline.fetch_user_reports = orig_fetch48
+        pipeline._schedule_export_prefetch = orig_sched
+        pipeline._tree_cache.clear()
+        db.update_settings(orig_st48)
+        db.revoke_token(tok48)
+    print("PASS: 48 跨任务401重登/REST与票据reauth拦截/CSV Fail-Closed与BOM/长编号精确匹配/5个新设置真实生效/审计CSV防公式 全部通过")
+
+
+async def test_49_all_deferred_security_perf_hardening() -> None:
+    print("=== [49/49] 遗留项全落地：OAuth确认/白名单/client_id/吊销联动、参数fail-closed、会话回收/跨worker缓存租约/FVS关闭、updater强校验、代理去token与CSRF ===")
+    import time
+    from pathlib import Path
+    from fastapi import HTTPException
+    from finereport_mcp import pipeline, fr_client, updater, oauth as oauth_mod
+    from finereport_mcp.crypto import hash_token
+    from finereport_mcp.database import _validate_settings_patch
+
+    db = gw_main.db
+    orig_st49 = {k: db.get_settings().get(k) for k in ("oauth_allowed_redirect_origins", "param_probe_fail_closed_enabled", "update_allow_http")}
+    orig_fetch49 = pipeline.fetch_user_reports
+    orig_insp49 = pipeline.inspect_report_params
+    orig_q49 = pipeline.query_report_live
+    orig_close49 = pipeline._close_fr_session_best_effort
+    orig_proxy49 = gw_main._proxy_client
+    orig_acq49 = fr_client._acquire_fr_client
+
+    try:
+        try:
+            _validate_settings_patch({"oauth_allowed_redirect_origins": ["http://evil.example.com"]})
+            raise AssertionError("非本机 http OAuth 来源不应允许")
+        except ValueError:
+            pass
+        assert _validate_settings_patch({"oauth_allowed_redirect_origins": ["http://127.0.0.1:8080/"]})["oauth_allowed_redirect_origins"] == ["http://127.0.0.1:8080"]
+        assert db.default_settings.get("param_probe_fail_closed_enabled") is True
+
+        transport = httpx.ASGITransport(app=gw_main.app)
+        db.update_settings({"oauth_allowed_redirect_origins": ["https://allowed.example.com"]})
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+            r_reg_bad = await client.post("/oauth/register", json={"redirect_uris": ["https://evil.example.com/cb"], "client_name": "bad_oauth_49"})
+            assert r_reg_bad.status_code == 400 and r_reg_bad.json().get("error") == "invalid_redirect_uri", r_reg_bad.text
+            r_reg_ok = await client.post("/oauth/register", json={"redirect_uris": ["https://allowed.example.com/cb"], "client_name": "good_oauth_49"})
+            assert r_reg_ok.status_code in (200, 201), r_reg_ok.text
+            cid49 = r_reg_ok.json()["client_id"]
+            r_plain = await client.get("/oauth/authorize", params={
+                "response_type": "code", "client_id": cid49, "redirect_uri": "https://allowed.example.com/cb",
+                "code_challenge": "x" * 43, "code_challenge_method": "plain", "state": "s49",
+            })
+            assert r_plain.status_code == 400 or (r_plain.status_code == 302 and "code=" not in r_plain.headers.get("location", "")), (r_plain.status_code, r_plain.headers.get("location"))
+        db.update_settings({"oauth_allowed_redirect_origins": []})
+
+        tok49_at = "frmcp_test49_at_for_refresh_revoke"
+        db.save_token(tok49_at, {"user_id": "u49_o", "user_name": "令牌49", "roles": ["user"]}, server_id="default", ttl_hours=1, fr_auth_token="jwt_49")
+        th49_at = hash_token(tok49_at)
+        rt_missing_cid = oauth_mod._new_refresh_token("cid49_mc", {"user_id": "u49_o", "user_name": "令牌49", "roles": ["user"]}, "jwt_fr_49a", src_token_hash=th49_at)
+        rt_for_revoke = oauth_mod._new_refresh_token("cid49_mc", {"user_id": "u49_o", "user_name": "令牌49", "roles": ["user"]}, "jwt_fr_49b", src_token_hash=th49_at)
+        with db._conn() as conn:
+            conn.execute("UPDATE oauth_refresh SET revoked=0 WHERE token_hash=?", (hash_token(rt_for_revoke),))
+            conn.commit()
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+            r_mc = await client.post("/oauth/token", data={"grant_type": "refresh_token", "refresh_token": rt_missing_cid})
+            assert r_mc.status_code == 400 and r_mc.json().get("error") == "invalid_grant", r_mc.text
+            with db._conn() as conn:
+                assert conn.execute("SELECT revoked FROM oauth_refresh WHERE token_hash=?", (hash_token(rt_missing_cid),)).fetchone()[0] == 1
+            r_rv = await client.post("/api/token/revoke", headers={"Authorization": "Bearer " + tok49_at})
+            assert r_rv.status_code == 200 and r_rv.json().get("revoked") is True and r_rv.json().get("revoked_refresh", 0) >= 1, r_rv.text
+            with db._conn() as conn:
+                assert conn.execute("SELECT revoked FROM oauth_refresh WHERE token_hash=?", (hash_token(rt_for_revoke),)).fetchone()[0] == 1
+
+        eid49 = "cpt_49_probe"
+        info49 = db.get_token(tok49_at)
+        info49["revoked"] = False
+        db.save_token(tok49_at, {"user_id": "u49_o", "user_name": "令牌49", "roles": ["user"]}, server_id="default", ttl_hours=1, fr_auth_token="jwt_49")
+        info49 = db.get_token(tok49_at)
+        t49 = {"entry_id": eid49, "name": "参数failclosed49", "path": "t49/p.cpt", "report_type": "cpt", "query_mode": "excel_export", "folder": "测试"}
+
+        async def _fetch49(*_a, **_kw):
+            return [t49]
+
+        async def _insp49_fail(*_a, **_kw):
+            raise fr_client.FRClientError("UPSTREAM_TIMEOUT: mock 参数探测超时")
+
+        q_calls49 = [0]
+
+        async def _q49_ok(*_a, **_kw):
+            q_calls49[0] += 1
+            return {"report_title": "t49", "query_mode": "live", "datasets": [{"name": "t49", "columns": ["a"], "rows": [{"a": 1}]}]}
+
+        pipeline.fetch_user_reports = _fetch49
+        pipeline.inspect_report_params = _insp49_fail
+        pipeline.query_report_live = _q49_ok
+        db.update_settings({"param_probe_fail_closed_enabled": True, "rate_limit_per_min": 0})
+        for _ in range(2):
+            pipeline._param_cache.clear()
+            pipeline._inflight_param_probes.clear()
+        pipeline._tree_cache.clear()
+        pipeline._query_cache.clear()
+        try:
+            await pipeline.execute_secure_query(token_info=info49, entry_id=eid49, raw_params={"area": "华东"}, channel="MCP")
+            raise AssertionError("参数探测失败时 fail-closed 应阻断裸查全量")
+        except HTTPException as exc:
+            assert exc.status_code == 504, exc.status_code
+        assert q_calls49[0] == 0, f"fail-closed 下不应发起上游数据查询: {q_calls49}"
+
+        try:
+            raw_res = await pipeline.execute_secure_query(token_info=info49, entry_id=eid49, raw_params={"area": "华东"}, channel="MCP", raw_passthrough=True)
+            assert raw_res and q_calls49[0] == 1, (bool(raw_res), q_calls49[0])
+        except HTTPException:
+            pipeline._param_cache.clear()
+            pipeline._query_cache.clear()
+            raise
+
+        pipeline._param_cache.clear()
+        pipeline._query_cache.clear()
+        db.update_settings({"param_probe_fail_closed_enabled": False})
+        res_fb = await pipeline.execute_secure_query(token_info=info49, entry_id=eid49, raw_params={"area": "华南"}, channel="MCP")
+        assert res_fb and q_calls49[0] == 2, q_calls49
+        db.update_settings({"param_probe_fail_closed_enabled": True})
+        pipeline.fetch_user_reports = orig_fetch49
+        pipeline.inspect_report_params = orig_insp49
+        pipeline.query_report_live = orig_q49
+
+        closed49 = []
+
+        async def _rec_close(fr_base_url, fr_auth_token, sid, timeout_s=2.0):
+            closed49.append(sid)
+
+        pipeline._close_fr_session_best_effort = _rec_close
+        pipeline._save_reusable_fr_session("default", "u49_s", "eid_s49", {}, "SID_OLD_49", server_base="http://127.0.0.1:9", fr_token="t")
+        pipeline._save_reusable_fr_session("default", "u49_s", "eid_s49", {}, "SID_NEW_49", server_base="http://127.0.0.1:9", fr_token="t")
+        await asyncio.sleep(0.05)
+        assert "SID_OLD_49" in closed49 and "SID_NEW_49" not in closed49, closed49
+        assert pipeline._load_reusable_fr_session("default", "u49_s", "eid_s49", {}) == "SID_NEW_49"
+        pipeline._drop_reusable_fr_session("default", "u49_s", "eid_s49", {})
+        pipeline._close_fr_session_best_effort = orig_close49
+
+        pipeline._export_cache_clear()
+        pipeline._export_cache_put("k49_disk_test", "f49.xlsx", "application/test", b"BYTES49")
+        pipeline._EXPORT_RESULT_CACHE.clear()
+        got49 = pipeline._export_cache_get("k49_disk_test")
+        assert got49 is not None and got49[2] == b"BYTES49", "磁盘共享缓存未命中"
+        pipeline._export_cache_clear()
+        assert pipeline._export_cache_get("k49_disk_test") is None, "清理后磁盘缓存仍残留"
+
+        lk49 = pipeline._export_lease_key("lease_k49")
+        lease_t1 = pipeline._export_lease_acquire_sync(lk49)
+        assert lease_t1, "首次租约应获取成功"
+        assert pipeline._export_lease_acquire_sync(lk49) == "", "持有中的租约不应被第二方重复获取"
+        pipeline._export_lease_release_sync(lk49, "wrong-token")
+        assert pipeline._export_lease_acquire_sync(lk49) == "", "错误 token 不应释放他人租约"
+        pipeline._export_lease_release_sync(lk49, lease_t1)
+        lease_t2 = pipeline._export_lease_acquire_sync(lk49)
+        assert lease_t2 and lease_t2 != lease_t1
+        pipeline._export_lease_release_sync(lk49, lease_t2)
+
+        closed_fvs49 = []
+        fvs_sid = "abcdef12-3456-7890-abcd-ef1234567890"
+        fail_fvs_names = [False]
+
+        class _FakeFVSCli49:
+            async def get(self, url, params=None, headers=None, **_kw):
+                params = params or {}
+                if params.get("op") == "closesessionid":
+                    closed_fvs49.append(str(params.get("sessionID")))
+                    return httpx.Response(200, text="ok")
+                if url.endswith("/view/duchamp"):
+                    return httpx.Response(200, text=f'<script>FR.SessionMgr.register("{fvs_sid}");</script>')
+                if url.endswith("/parameters/names"):
+                    if fail_fvs_names[0]:
+                        raise RuntimeError("mock fvs names failure")
+                    return httpx.Response(200, json=["P1"])
+                if url.endswith("/widgets"):
+                    return httpx.Response(200, json={})
+                return httpx.Response(200, json={})
+
+        from contextlib import asynccontextmanager
+
+        @asynccontextmanager
+        async def _fake_acq49(*_a, **_kw):
+            yield _FakeFVSCli49()
+
+        fr_client._acquire_fr_client = _fake_acq49
+        entry_fvs49 = {"entry_id": "fvs49", "name": "FVS测试49", "path": "fvs/a.fvs", "report_type": "fvs"}
+        r_fvs = await fr_client.inspect_report_params("http://127.0.0.1:9/webroot/decision", "tok", entry_fvs49)
+        assert r_fvs["parameters"][0]["name"] == "P1" and closed_fvs49 == [fvs_sid], (r_fvs.get("parameters"), closed_fvs49)
+        fail_fvs_names[0] = True
+        try:
+            await fr_client.inspect_report_params("http://127.0.0.1:9/webroot/decision", "tok", entry_fvs49)
+            raise AssertionError("FVS 异常路径应抛出原异常")
+        except RuntimeError:
+            pass
+        assert closed_fvs49.count(fvs_sid) == 2, f"FVS 异常退出也应关闭会话: {closed_fvs49}"
+        fr_client._acquire_fr_client = orig_acq49
+
+        assert updater._validate_sha256("A" * 64) == "a" * 64
+        try:
+            updater._validate_sha256("bad-sha")
+            raise AssertionError("非法 sha256 未拒绝")
+        except ValueError:
+            pass
+        assert updater._validate_fetch_url("http://127.0.0.1:8080/a.tar.gz").startswith("http://127.0.0.1")
+        for bad_u in ("http://evil.example.com/a.tar.gz", "http://10.1.2.3/a.tar.gz", "ftp://example.com/a.tar.gz"):
+            try:
+                updater._validate_fetch_url(bad_u)
+                raise AssertionError(f"不安全下载地址未拒绝: {bad_u}")
+            except ValueError:
+                pass
+        cur_ver49 = updater.get_current_version()
+        try:
+            updater.start_update_job("online", target_version=cur_ver49, download_url="https://example.com/p.tar.gz", expected_sha="b" * 64)
+            raise AssertionError("同版本/非更新版本默认应拒绝")
+        except ValueError:
+            pass
+
+        tok49_px = "frmcp_test49_proxy_token"
+        db.save_token(tok49_px, {"user_id": "u49_px", "user_name": "代理49", "roles": ["user"]}, server_id="default", ttl_hours=1, fr_auth_token="jwt_px49")
+        proxy_seen49 = []
+
+        class _Proxy49:
+            async def request(self, method, url, headers=None, content=None):
+                proxy_seen49.append((method, url, dict(headers or {})))
+                return httpx.Response(200, content=b"<html>ok49</html>", headers={"content-type": "text/html"})
+
+        gw_main._proxy_client = _Proxy49()
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver", follow_redirects=False) as client:
+            r_px_ok = await client.get(
+                f"/webroot/decision/view/report?viewlet=a.cpt&op=view&token={tok49_px}&month=7",
+                headers={"Referer": f"http://testserver/api/v1/view/cpt?token={tok49_px}&month=7", "Origin": "http://testserver"},
+            )
+            assert r_px_ok.status_code == 200, (r_px_ok.status_code, r_px_ok.text[:120])
+            assert proxy_seen49, "代理未转发请求"
+            seen_url = proxy_seen49[-1][1]
+            seen_ref = proxy_seen49[-1][2].get("referer") or proxy_seen49[-1][2].get("Referer") or ""
+            assert "month=7" in seen_url and "token=" not in seen_url and "ticket=" not in seen_url, seen_url
+            assert "month=7" in seen_ref and "token=" not in seen_ref, seen_ref
+
+            n_before_csrf = len(proxy_seen49)
+            r_csrf49 = await client.post("/webroot/decision/view/report?op=fr_write", data="x=1", headers={"Origin": "http://evil.example.com", "Cookie": f"fr_gw_session={tok49_px}"})
+            assert r_csrf49.status_code == 403 and len(proxy_seen49) == n_before_csrf, r_csrf49.status_code
+
+            vt49 = db.cipher.sign_ticket({"k": "view", "e": "eid_vt49", "h": hash_token(tok49_px)}, ttl_seconds=600)
+            r_vt_post = await client.post("/webroot/decision/view/report?op=fr_write", headers={"Origin": "http://testserver"}, cookies={"fr_gw_view": vt49})
+            assert r_vt_post.status_code == 403, r_vt_post.status_code
+            r_vt_get = await client.get("/webroot/decision/view/report?op=export&format=xlsx", cookies={"fr_gw_view": vt49})
+            assert r_vt_get.status_code == 200, r_vt_get.status_code
+
+        html_path = Path(gw_main.__file__).resolve().parent.parent / "static" / "index.html"
+        if html_path.is_file():
+            h_txt = html_path.read_text(encoding="utf-8")
+            for fid in ("audit-page-size", "btn-audit-prev", "btn-audit-next", "cfg-param-probe-fc", "cfg-oauth-redirect-origins", "cfg-update-allow-http"):
+                assert fid in h_txt, fid
+    finally:
+        pipeline.fetch_user_reports = orig_fetch49
+        pipeline.inspect_report_params = orig_insp49
+        pipeline.query_report_live = orig_q49
+        pipeline._close_fr_session_best_effort = orig_close49
+        gw_main._proxy_client = orig_proxy49
+        fr_client._acquire_fr_client = orig_acq49
+        pipeline._export_cache_clear()
+        db.update_settings(orig_st49)
+        db.revoke_token(tok49_at)
+        try:
+            db.revoke_token("frmcp_test49_proxy_token")
+        except Exception:
+            pass
+        pipeline._param_cache.clear()
+        pipeline._query_cache.clear()
+        pipeline._tree_cache.clear()
+    print("PASS: 49 全部遗留安全与性能加固项真实生效验证通过")
+
+
+async def test_50_deep_concurrency_and_contract_regressions() -> None:
+    print("=== [50/50] 深挖回归：未启动流零漏槽/租约心跳/peer不裸跑/LRU与CAS防误杀/非默认server刷新/延迟重放整链吊销/consent跨进程原子/非ASCII防500/代理参数与Cookie ===")
+    import base64
+    import hashlib
+    import io
+    import re
+    import secrets
+    import threading
+    import time
+    import urllib.parse
+    from fastapi import HTTPException
+    from openpyxl import Workbook
+    from finereport_mcp import pipeline, oauth as oauth_mod, updater
+    from finereport_mcp.crypto import hash_token
+
+    db = gw_main.db
+    transport = httpx.ASGITransport(app=gw_main.app)
+
+    tok50 = "frmcp_test50_stream_tok"
+    db.save_token(tok50, {"user_id": "u50_exp", "user_name": "导出50", "roles": ["user"]}, server_id="default", ttl_hours=1, fr_auth_token="jwt_50_exp")
+    info50 = db.get_token(tok50)
+    t50 = {"entry_id": "eid50_sem", "name": "导出流50表", "path": "t50/sem.cpt", "report_type": "cpt", "query_mode": "excel_export", "folder": "测试"}
+
+    orig_target50 = pipeline._require_visible_target
+    orig_gates50 = pipeline._enforce_query_gates
+    orig_res50 = pipeline.resolve_biz_params
+    orig_open50 = pipeline.open_native_excel_export_stream
+    orig_tfr50 = pipeline.transform_xlsx_bytes
+    orig_wait_w50 = pipeline._EXPORT_LEASE_WAIT_TIMEOUT
+    orig_wait_t50 = pipeline._EXPORT_PEER_TOTAL_WAIT
+    orig_poll50 = pipeline._EXPORT_LEASE_POLL_INTERVAL
+
+    try:
+        pipeline._require_visible_target = lambda *a, **kw: asyncio.sleep(0, result=t50)
+        pipeline._enforce_query_gates = lambda *a, **kw: asyncio.sleep(0)
+        pipeline.resolve_biz_params = lambda *a, **kw: asyncio.sleep(0, result=(dict(a[3] or {}), []))
+        pipeline.transform_xlsx_bytes = lambda data, *a, **kw: (data, 0)
+        pipeline._export_cache_clear()
+
+        max_exp50 = int(db.get_settings().get("max_concurrent_exports", 12))
+        sem50 = pipeline._get_export_semaphore(max_exp50)
+        v0 = sem50._value
+
+        async def _fast_open50(**kw):
+            async def _g():
+                yield b"PK\x03\x04" + b"stream50bytes"
+            return "s50.xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", _g()
+
+        pipeline.open_native_excel_export_stream = _fast_open50
+        streams50 = []
+        for i_u in range(3):
+            _, _, s_u, _ = await pipeline.prepare_export_excel_stream_secure(
+                token_info=info50, entry_id=t50["entry_id"], raw_params={"unstarted": str(i_u)}, channel="EXPORT", fmt="excel"
+            )
+            streams50.append(s_u)
+        assert all(isinstance(s, pipeline._ManagedExportStream) for s in streams50), "导出流应返回可显式释放资源的包装器"
+        assert sem50._value == v0 - 3, (sem50._value, v0)
+        await streams50[0].aclose()
+        await streams50[0].aclose()
+        assert sem50._value == v0 - 2, "未启动流 aclose 必须释放信号量且幂等"
+        for s in streams50[1:]:
+            await s.aclose()
+        assert sem50._value == v0, f"未启动流全部关闭后信号量应完全恢复: {sem50._value} vs {v0}"
+        with db._conn() as conn:
+            left_lk = conn.execute("SELECT COUNT(*) FROM runtime_guard_state WHERE guard_key LIKE 'exlease:%'").fetchone()[0]
+        assert left_lk == 0, f"未启动流关闭后不应残留租约行: {left_lk}"
+
+        pipeline._EXPORT_LEASE_WAIT_TIMEOUT = 0.2
+        pipeline._EXPORT_PEER_TOTAL_WAIT = 0.5
+        pipeline._EXPORT_LEASE_POLL_INTERVAL = 0.05
+        pipeline._export_cache_clear()
+        k_peer50 = pipeline._export_cache_key(info50, t50["entry_id"], "excel", "", {"peer": "p50"})
+        lk_peer50 = pipeline._export_lease_key(k_peer50)
+        held50 = pipeline._export_lease_acquire_sync(lk_peer50)
+        assert held50
+        bare_open50 = [0]
+        orig_smart50 = pipeline._open_export_stream_smart
+
+        async def _smart_should_not_bare(*_a, **_kw):
+            bare_open50[0] += 1
+            raise AssertionError("peer 租约忙时不应无租约裸跑上游导出")
+
+        pipeline._open_export_stream_smart = _smart_should_not_bare
+        got503 = False
+        try:
+            await pipeline.prepare_export_excel_stream_secure(
+                token_info=info50, entry_id=t50["entry_id"], raw_params={"peer": "p50"}, channel="EXPORT", fmt="excel"
+            )
+        except HTTPException as exc50:
+            got503 = exc50.status_code == 503
+        finally:
+            pipeline._export_lease_release_sync(lk_peer50, held50)
+            pipeline._open_export_stream_smart = orig_smart50
+        assert got503 and bare_open50[0] == 0, (got503, bare_open50[0])
+
+        k_hb50 = "hb_k50"
+        lk_hb50 = pipeline._export_lease_key(k_hb50)
+        orig_ttl50 = pipeline._EXPORT_LEASE_TTL
+        pipeline._EXPORT_LEASE_TTL = 0.6
+        hb_tok50 = pipeline._export_lease_acquire_sync(lk_hb50)
+        assert hb_tok50
+        try:
+            async with pipeline._export_lease_heartbeat(lk_hb50, hb_tok50):
+                await asyncio.sleep(1.25)
+                assert pipeline._export_lease_acquire_sync(lk_hb50) == "", "心跳保活期间超过初始 TTL 租约不应被抢占"
+        finally:
+            pipeline._export_lease_release_sync(lk_hb50, hb_tok50)
+            pipeline._EXPORT_LEASE_TTL = orig_ttl50
+
+        cas_k50 = pipeline._fr_session_state_key("default", "u50_cas", "eid_cas", {})
+        db.set_guard_state(cas_k50, "SID_NEW_CAS")
+        dropped_cas = pipeline._drop_reusable_fr_session("default", "u50_cas", "eid_cas", {}, expected_sid="SID_OLD_CAS")
+        assert dropped_cas is False and pipeline._load_reusable_fr_session("default", "u50_cas", "eid_cas", {}) == "SID_NEW_CAS", "旧快照 CAS 删除绝不能误删新 sid"
+        pipeline._drop_reusable_fr_session("default", "u50_cas", "eid_cas", {}, expected_sid="SID_NEW_CAS")
+        pipeline._export_cache_clear()
+        await pipeline._export_cache_put_async("k50_async_cache", "a50.xlsx", "application/test", b"ASYNC50")
+        pipeline._EXPORT_RESULT_CACHE.clear()
+        got_ac50 = await pipeline._export_cache_get_async("k50_async_cache")
+        assert got_ac50 and got_ac50[2] == b"ASYNC50", "异步磁盘缓存读写往返失败"
+        pipeline._export_cache_clear()
+
+        db.save_token("frmcp_test50_no_backfill_tok", {"user_id": "u50_nb", "user_name": "回填50", "roles": ["user"]}, server_id="default", ttl_hours=1, fr_auth_token="jwt_old_nb")
+        db.mark_token_reauth_required(hash_token("frmcp_test50_no_backfill_tok"), "nb_test")
+        db.save_user_fr_session("default", "u50_nb", fr_auth_token="jwt_fresh_shared_nb", password="pw_nb", username="u50_nb")
+        assert db.get_token("frmcp_test50_no_backfill_tok")["fr_auth_token"] == "", "save_user_fr_session 不应把会话回填进被清空的令牌"
+        assert db.is_token_reauth_required(hash_token("frmcp_test50_no_backfill_tok")) is True
+        db.clear_token_reauth_required(hash_token("frmcp_test50_no_backfill_tok"))
+        db.revoke_token("frmcp_test50_no_backfill_tok")
+    finally:
+        pipeline._require_visible_target = orig_target50
+        pipeline._enforce_query_gates = orig_gates50
+        pipeline.resolve_biz_params = orig_res50
+        pipeline.open_native_excel_export_stream = orig_open50
+        pipeline.transform_xlsx_bytes = orig_tfr50
+        pipeline._EXPORT_LEASE_WAIT_TIMEOUT = orig_wait_w50
+        pipeline._EXPORT_PEER_TOTAL_WAIT = orig_wait_t50
+        pipeline._EXPORT_LEASE_POLL_INTERVAL = orig_poll50
+        pipeline._export_cache_clear()
+        db.revoke_token(tok50)
+
+    nondef50 = "srv_nondef_50_test"
+    db.upsert_server({"id": nondef50, "name": "非默认50", "base_url": "http://nondef50.invalid/webroot/decision", "auth_mode": "auto", "enabled": True, "is_default": False})
+    ru50 = "http://127.0.0.1:54450/oauth/cb"
+    orig_oauth_login50 = oauth_mod.login_finereport
+    orig_mcp_login50 = gw_main.login_finereport
+    orig_resolve_roles50 = getattr(oauth_mod, "_resolve_roles", None)
+
+    async def _login50(fr_base_url, username, password, auth_mode="auto"):
+        return {"fr_auth_token": f"fr_jwt_50_{username}_{secrets.token_hex(3)}", "user_id": username, "user_name": username}
+
+    oauth_mod.login_finereport = _login50
+    if orig_resolve_roles50 is not None:
+        async def _roles50(*_a, **_kw):
+            return "user", ["user"], False, ""
+        oauth_mod._resolve_roles = _roles50
+
+    async def _mk_code_and_ct(client, cid, verifier):
+        ch = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode("ascii")).digest()).rstrip(b"=").decode()
+        form = {"client_id": cid, "redirect_uri": ru50, "response_type": "code", "code_challenge": ch, "code_challenge_method": "S256", "state": "st50", "username": "u50oa", "password": "pw50ok", "server_id": nondef50}
+        rp = await client.post("/oauth/authorize", data=form)
+        assert rp.status_code == 200 and 'name="consent_token"' in rp.text, (rp.status_code, rp.text[:150])
+        ct = re.search(r'name="consent_token"\s+value="([^"]+)"', rp.text).group(1)
+        ra = await client.post("/oauth/consent", data={"consent_token": ct, "action": "approve"})
+        assert ra.status_code == 302, ra.status_code
+        code = urllib.parse.parse_qs(urllib.parse.urlsplit(ra.headers["location"]).query)["code"][0]
+        return ct, code
+
+    def _rt_row50(rt):
+        with db._conn() as conn:
+            r = conn.execute("SELECT * FROM oauth_refresh WHERE token_hash=?", (hash_token(rt),)).fetchone()
+        return dict(r) if r else None
+
+    try:
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+            reg50 = await client.post("/oauth/register", json={"client_name": "Regress50", "redirect_uris": [ru50]})
+            assert reg50.status_code in (200, 201), reg50.text
+            cid50 = reg50.json()["client_id"]
+
+            v1 = "v" + secrets.token_urlsafe(40)
+            ct_a, code_a = await _mk_code_and_ct(client, cid50, v1)
+            ex_a = await client.post("/oauth/token", data={"grant_type": "authorization_code", "code": code_a, "client_id": cid50, "redirect_uri": ru50, "code_verifier": v1})
+            assert ex_a.status_code == 200, ex_a.text
+            at1, rt1 = ex_a.json()["access_token"], ex_a.json()["refresh_token"]
+            assert db.get_token(at1)["server_id"] == nondef50
+
+            rf1 = await client.post("/oauth/token", data={"grant_type": "refresh_token", "refresh_token": rt1, "client_id": cid50})
+            assert rf1.status_code == 200, rf1.text
+            at2, rt2 = rf1.json()["access_token"], rf1.json()["refresh_token"]
+            assert db.get_token(at2)["server_id"] == nondef50 and db.get_token(at2)["fr_auth_token"].startswith("fr_jwt_50_u50oa")
+
+            immed_replay = await client.post("/oauth/token", data={"grant_type": "refresh_token", "refresh_token": rt1, "client_id": cid50})
+            assert immed_replay.status_code == 400, immed_replay.status_code
+            assert db.get_token(at2)["revoked"] is False and _rt_row50(rt2)["revoked"] == 0, "30秒内并发/立即重放不应连坐吊销新令牌"
+
+            with db._conn() as conn:
+                conn.execute("UPDATE oauth_refresh SET revoked_ts=? WHERE token_hash=?", (time.time() - 60, hash_token(rt1)))
+                conn.commit()
+            late_replay = await client.post("/oauth/token", data={"grant_type": "refresh_token", "refresh_token": rt1, "client_id": cid50})
+            assert late_replay.status_code == 400
+            assert db.get_token(at2)["revoked"] is True and _rt_row50(rt2)["revoked"] == 1, "超过30秒延迟重放应吊销整链 access+refresh"
+            rf_dead = await client.post("/oauth/token", data={"grant_type": "refresh_token", "refresh_token": rt2, "client_id": cid50})
+            assert rf_dead.status_code == 400, "链被吊销后旧 RT2 绝不能再换票"
+
+            v_bad50 = "v" + secrets.token_urlsafe(40)
+            ct_bad, code_bad = await _mk_code_and_ct(client, cid50, v_bad50)
+            bad_ex = await client.post("/oauth/token", data={"grant_type": "authorization_code", "code": code_bad, "client_id": cid50, "redirect_uri": ru50, "code_verifier": "非ASCIIverifier" + "a" * 45})
+            assert bad_ex.status_code == 400, f"非 ASCII verifier 必须返回 400 而非 500: {bad_ex.status_code}"
+            good_after_bad = await client.post("/oauth/token", data={"grant_type": "authorization_code", "code": code_bad, "client_id": cid50, "redirect_uri": ru50, "code_verifier": v_bad50})
+            assert good_after_bad.status_code == 200, "格式校验失败不应误消费有效授权码"
+
+        ct_conc = [0]
+        conc_results = []
+
+        def _thread_approve():
+            import asyncio as _aio
+            async def _run_one():
+                async with httpx.AsyncClient(transport=httpx.ASGITransport(app=gw_main.app), base_url="http://testserver", follow_redirects=False) as c:
+                    r = await c.post("/oauth/consent", data={"consent_token": ct_conc[0], "action": "approve"})
+                    return r.status_code, r.headers.get("location") or ""
+            try:
+                conc_results.append(_aio.run(_run_one()))
+            except BaseException as e:
+                conc_results.append((0, repr(e)))
+
+        v_c50 = "v" + secrets.token_urlsafe(40)
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver", follow_redirects=False) as client:
+            ch_c = base64.urlsafe_b64encode(hashlib.sha256(v_c50.encode()).digest()).rstrip(b"=").decode()
+            rp_c = await client.post("/oauth/authorize", data={"client_id": cid50, "redirect_uri": ru50, "response_type": "code", "code_challenge": ch_c, "code_challenge_method": "S256", "state": "sc", "username": "u50conc", "password": "pw50ok", "server_id": nondef50})
+            ct_conc[0] = re.search(r'name="consent_token"\s+value="([^"]+)"', rp_c.text).group(1)
+        ths = [threading.Thread(target=_thread_approve) for _ in range(2)]
+        for t in ths: t.start()
+        for t in ths: t.join(timeout=20)
+        assert len(conc_results) == 2 and all(x[0] == 302 for x in conc_results), conc_results
+        codes_conc = [urllib.parse.parse_qs(urllib.parse.urlsplit(x[1]).query)["code"][0] for x in conc_results]
+        assert codes_conc[0] == codes_conc[1], f"跨 worker 并发 approve 同一票据应幂等返回同一张有效 code: {codes_conc}"
+
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver", follow_redirects=False) as client:
+            ex_c = await client.post("/oauth/token", data={"grant_type": "authorization_code", "code": codes_conc[0], "client_id": cid50, "redirect_uri": ru50, "code_verifier": v_c50})
+            assert ex_c.status_code == 200, ex_c.text
+            r_reapprove = await client.post("/oauth/consent", data={"consent_token": ct_conc[0], "action": "approve"})
+            assert r_reapprove.status_code == 302
+            code_after_used = urllib.parse.parse_qs(urllib.parse.urlsplit(r_reapprove.headers["location"]).query)["code"][0]
+            assert code_after_used != codes_conc[0], "已兑换的旧 code 重提应签发新 code 而非返回废码"
+            ex_after_used = await client.post("/oauth/token", data={"grant_type": "authorization_code", "code": code_after_used, "client_id": cid50, "redirect_uri": ru50, "code_verifier": v_c50})
+            assert ex_after_used.status_code == 200, "重提签发的新 code 应可正常换 token"
+            rt_used = ex_after_used.json()["refresh_token"]
+            at_used = ex_after_used.json()["access_token"]
+            db.mark_token_reauth_required(hash_token(at_used), "reauth_refresh_no_burn")
+            rf_reauth = await client.post("/oauth/token", data={"grant_type": "refresh_token", "refresh_token": rt_used, "client_id": cid50})
+            assert rf_reauth.status_code == 400 and _rt_row50(rt_used)["revoked"] == 0, "父令牌 reauth 校验失败不应烧毁未使用的 refresh token"
+            db.clear_token_reauth_required(hash_token(at_used))
+    finally:
+        oauth_mod.login_finereport = orig_oauth_login50
+        if orig_resolve_roles50 is not None:
+            oauth_mod._resolve_roles = orig_resolve_roles50
+        with db._conn() as conn:
+            conn.execute("DELETE FROM fr_servers WHERE id=?", (nondef50,))
+            conn.commit()
+
+    tok50_px = "frmcp_test50_proxy_cookie_tok"
+    db.save_token(tok50_px, {"user_id": "u50_px", "user_name": "代理50", "roles": ["user"]}, server_id="default", ttl_hours=1, fr_auth_token="jwt_px50")
+    fake_calls50 = []
+
+    class _FP50:
+        async def request(self, method, url, headers=None, content=None):
+            fake_calls50.append((method, url, dict(headers or {})))
+            return httpx.Response(200, content=b"<html>ok50</html>", headers={"content-type": "text/html"})
+
+    orig_proxy50 = gw_main._proxy_client
+    gw_main._proxy_client = _FP50()
+    try:
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver", follow_redirects=False) as client:
+            r_biz = await client.get("/webroot/decision/view/report?token=biz_param_50&ticket=WO50&month=7", cookies={"fr_gw_session": tok50_px})
+            assert r_biz.status_code == 200, r_biz.status_code
+            u_biz = fake_calls50[-1][1]
+            assert "ticket=WO50" in u_biz and "token=biz_param_50" in u_biz, u_biz
+
+            r_me_c = await client.get("/api/auth/me", headers={"Authorization": "Bearer " + tok50_px})
+            assert r_me_c.status_code == 200 and "fr_gw_session=" in r_me_c.headers.get("set-cookie", ""), r_me_c.headers.get("set-cookie")
+
+            vt50 = db.cipher.sign_ticket({"k": "view", "e": "eid_vt50", "h": hash_token(tok50_px)}, ttl_seconds=600)
+            async with httpx.AsyncClient(transport=transport, base_url="http://testserver", follow_redirects=False) as vt_client:
+                r_pc = await vt_client.post("/webroot/decision/view/report?op=fr_dialog&cmd=parameter_commit", cookies={"fr_gw_view": vt50}, headers={"Origin": "http://testserver"})
+                assert r_pc.status_code == 200, ("parameter_commit 不应被误拦", r_pc.status_code)
+                r_fw = await vt_client.post("/webroot/decision/view/report?op=view", data={"op": "fr_write", "cmd": "submit_w_report"}, cookies={"fr_gw_view": vt50}, headers={"Origin": "http://testserver", "Content-Type": "application/x-www-form-urlencoded"})
+                assert r_fw.status_code == 403, "form body 里的写操作也必须被拦截"
+    finally:
+        gw_main._proxy_client = orig_proxy50
+        db.revoke_token(tok50_px)
+
+    for bad_ip in ("http://2130706433/", "http://0x7f000001/", "http://0177.0.0.1/"):
+        try:
+            updater._validate_fetch_url(bad_ip + "p.tar.gz")
+            raise AssertionError(f"非标准 IP 未拦截: {bad_ip}")
+        except ValueError:
+            pass
+    try:
+        updater._validate_fetch_url("https://user:pw@example.com/p.tar.gz")
+        raise AssertionError("userinfo URL 未拒绝")
+    except ValueError:
+        pass
+
+    st_path50 = updater._state_path()
+    orig_state_bytes50 = st_path50.read_bytes() if st_path50.is_file() else None
+    orig_popen50 = updater.subprocess.Popen
+    try:
+        def _boom_popen(*_a, **_kw):
+            raise OSError("mock popen boom 50")
+
+        updater.subprocess.Popen = _boom_popen
+        try:
+            updater.start_update_job("online", target_version="99.0.0", download_url="https://example.com/p.tar.gz", expected_sha="a" * 64, allow_downgrade=False)
+            raise AssertionError("Popen 异常应上抛")
+        except OSError:
+            pass
+        assert updater.get_state().get("job", {}).get("status") == "failed", updater.get_state().get("job")
+
+        class _FakeProc50:
+            pid = 424250
+
+        updater.subprocess.Popen = lambda *a, **kw: _FakeProc50()
+        jid50 = updater.start_update_job("online", target_version="99.0.0", download_url="https://example.com/p2.tar.gz", expected_sha="b" * 64, allow_downgrade=False)
+        assert jid50, "Popen 失败后应立即能发起新更新任务而不被 queued 锁死 10 分钟"
+    finally:
+        updater.subprocess.Popen = orig_popen50
+        if orig_state_bytes50 is not None:
+            st_path50.write_bytes(orig_state_bytes50)
+        else:
+            try:
+                st_path50.unlink(missing_ok=True)
+            except Exception:
+                pass
+
+    print("PASS: 50 全部深挖回归点（并发/租约/会话/令牌/确认/反代/更新器）离线验证通过")
+
+
+async def test_51_audit_page_and_perf_regressions() -> None:
+    print("=== [51/51] 审计与监控页全链路修复 + 角色撤销/CSRF/脱敏 + 热路径性能回归 ===")
+    import base64
+    import json
+    import os
+    import random
+    import tempfile
+    import uuid
+    from pathlib import Path
+
+    import httpx
+    import finereport_mcp.main as gw_main
+    import finereport_mcp.pipeline as pipeline
+    import finereport_mcp.sanitizer as sanitizer
+    from finereport_mcp.database import GatewayDB
+
+    db = gw_main.db
+    orig_admins = list(db.get_settings().get("admin_users") or [])
+    orig_auditors = list(db.get_settings().get("auditor_users") or [])
+    orig_sync = bool(db.get_settings().get("sync_fr_admin"))
+    tok51_admin = "frmcp_test51_admin_" + uuid.uuid4().hex[:12]
+    tok51_role = "frmcp_test51_role_" + uuid.uuid4().hex[:12]
+    tok51_rl = "frmcp_test51_rl_" + uuid.uuid4().hex[:12]
+    db.save_token(tok51_admin, {"user_id": "adm51", "user_name": "管理51", "roles": ["admin"], "is_admin": True}, server_id="default", ttl_hours=1)
+    adm_hdr = {"Authorization": f"Bearer {tok51_admin}"}
+
+    transport = httpx.ASGITransport(app=gw_main.app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+        try:
+            uid_page = "u51_pager"
+            now_rows = []
+            for i in range(360):
+                now_rows.append({
+                    "user_id": uid_page, "user_name": "分页用户51", "channel": "MCP", "action": "query",
+                    "target": f"eid_51_{i}", "clicked_element": f"UX:报表{i}",
+                    "raw_params": {"region": "华东"}, "row_count": 10,
+                    "latency_ms": 12000 if i == 0 else 200,
+                    "detail": f"【报表{i}】返回 10 行",
+                })
+            now_rows[1]["injected_params"] = {"password": "TopSecretP51", "phone": "13812345678", "region": "华东"}
+            rids51 = db.write_audit_batch(now_rows)
+            assert len(rids51) == 360
+            dwell_recs = [
+                {
+                    "user_id": uid_page, "user_name": "分页用户51", "channel": "WEB_ACTION", "action": "report_dwell",
+                    "target": "eid_dwell_51", "clicked_element": "portal", "latency_ms": 90000,
+                    "detail": f"报表页面停留 {90} 秒 [报表51]",
+                }
+                for _ in range(5)
+            ]
+            db.write_audit_batch(dwell_recs)
+            uuid51 = "51515151-1111-4222-8333-444444444444"
+            db.write_audit({
+                "user_id": uid_page, "user_name": "分页用户51", "channel": "MCP", "action": "query",
+                "target": uuid51, "clicked_element": "portal", "latency_ms": 300,
+                "detail": "查询完成", "row_count": 5,
+            })
+            expected_total = 366
+
+            r_p1 = await client.get("/api/audit/page", params={"user": uid_page, "limit": 50, "offset": 0}, headers=adm_hdr)
+            assert r_p1.status_code == 200, r_p1.text
+            d1 = r_p1.json()
+            assert d1["total"] == expected_total and len(d1["items"]) == 50, (d1["total"], len(d1["items"]))
+            assert d1["summary"]["slow"] == 1, d1["summary"]
+            r_last = await client.get("/api/audit/page", params={"user": uid_page, "limit": 50, "offset": 350}, headers=adm_hdr)
+            d_last = r_last.json()
+            assert len(d_last["items"]) == expected_total - 350 and all(r["user_id"] == uid_page for r in d_last["items"])
+            r_old_list = await client.get("/api/audit/logs", params={"user": uid_page, "limit": 10}, headers=adm_hdr)
+            assert r_old_list.status_code == 200 and isinstance(r_old_list.json(), list)
+
+            r_slow = await client.get("/api/audit/page", params={"user": uid_page, "min_latency_ms": 10000, "limit": 50}, headers=adm_hdr)
+            slow_items = r_slow.json()["items"]
+            assert slow_items and all(r["action"] != "report_dwell" for r in slow_items), slow_items[:2]
+
+            r_uuid = await client.get("/api/audit/page", params={"report": uuid51, "hide_noise": "false", "limit": 50}, headers=adm_hdr)
+            assert r_uuid.json()["total"] == 1 and r_uuid.json()["items"][0]["target"] == uuid51
+            assert r_uuid.json()["items"][0]["report_filter"] == uuid51, r_uuid.json()["items"][0]["report_filter"]
+
+            r_secret = await client.get("/api/audit/page", params={"user": uid_page, "keyword": "TopSecretP51"}, headers=adm_hdr)
+            assert r_secret.json()["total"] == 0, "injected_params 密码未脱敏导致可搜出"
+            r_csv = await client.get("/api/audit/export", params={"user": uid_page}, headers=adm_hdr)
+            assert r_csv.status_code == 200 and r_csv.content.startswith(b"\xef\xbb\xbf")
+            csv_txt = r_csv.content.decode("utf-8-sig")
+            assert "TopSecretP51" not in csv_txt and "13812345678" not in csv_txt and "138****5678" in csv_txt
+            with db._conn() as conn:
+                raw_inj_stored = conn.execute("SELECT injected_params FROM unified_report_audit WHERE id=?", (rids51[1],)).fetchone()[0]
+            assert "TopSecretP51" not in raw_inj_stored and "13812345678" not in raw_inj_stored, raw_inj_stored
+            inj_parsed = json.loads(raw_inj_stored)
+            assert inj_parsed["password"] == "***" and inj_parsed["region"] == "华东", inj_parsed
+
+            r_dw_inf = await client.post(
+                "/api/v1/audit/client-event",
+                content='{"event_type":"dwell","target":"eid_inf51","report_name":"销售51表","source":"portal","meta":{"duration_sec":1e999}}',
+                headers={**adm_hdr, "Content-Type": "application/json"},
+            )
+            assert r_dw_inf.status_code == 200, r_dw_inf.text
+            r_dw_big = await client.post(
+                "/api/v1/audit/client-event",
+                json={"event_type": "dwell", "target": "eid_big51", "report_name": "销售51表", "meta": {"duration_sec": 10**30}},
+                headers=adm_hdr,
+            )
+            assert r_dw_big.status_code == 200
+            r_dw_real = await client.post(
+                "/api/v1/audit/client-event",
+                json={"event_type": "dwell", "target": uuid51, "report_name": "销售51表", "source": "portal", "meta": {"duration_sec": 42}},
+                headers=adm_hdr,
+            )
+            assert r_dw_real.status_code == 200
+            dw_list = await client.get("/api/audit/page", params={"user": "adm51", "keyword": "销售51表", "hide_noise": "false", "limit": 20}, headers=adm_hdr)
+            dw_items = dw_list.json()["items"]
+            assert any(r["target"] == "eid_inf51" and r["latency_ms"] == 0 for r in dw_items), dw_items
+            assert any(r["target"] == "eid_big51" and r["latency_ms"] == 3600000 for r in dw_items)
+            dw_real_row = next(r for r in dw_items if r["target"] == uuid51 and r["latency_ms"] == 42000)
+            assert dw_real_row["report_name"] == "销售51表" and dw_real_row["report_filter"] == "销售51表"
+
+            r_cp_if = await client.post(
+                "/api/v1/audit/client-event",
+                json={"event_type": "copy", "target": uuid51, "report_name": "iframe表51", "source": "iframe", "meta": {"char_count": 9}},
+                headers=adm_hdr,
+            )
+            assert r_cp_if.status_code == 200
+            cp_list = await client.get("/api/audit/page", params={"keyword": "iframe表51", "hide_noise": "false", "limit": 10}, headers=adm_hdr)
+            assert cp_list.json()["total"] >= 1 and all(r["report_name"] == "iframe表51" for r in cp_list.json()["items"]), cp_list.json()
+
+            rl_hdr = {"Authorization": f"Bearer {tok51_rl}"}
+            db.save_token(tok51_rl, {"user_id": "u51_rl", "user_name": "限流51", "roles": ["user"]}, server_id="default", ttl_hours=1)
+            codes_rl = []
+            for _i in range(65):
+                rr = await client.post("/api/v1/audit/client-event", json={"event_type": "copy", "meta": {"char_count": 3}}, headers=rl_hdr)
+                codes_rl.append(rr.status_code)
+            assert all(c == 200 for c in codes_rl[:60]) and 429 in codes_rl[60:], codes_rl
+
+            orig_list_fn = gw_main.list_user_reports_secure
+            seen_ch = []
+
+            async def _fake_list51(*_a, **kw):
+                seen_ch.append(kw.get("channel"))
+                return []
+
+            gw_main.list_user_reports_secure = _fake_list51
+            try:
+                r_rp = await client.get("/api/v1/reports", headers={**adm_hdr, "X-FR-Client": "portal"})
+                r_rs = await client.get("/api/v1/reports", headers=adm_hdr)
+                assert r_rp.status_code == 200 and r_rs.status_code == 200
+                assert seen_ch == ["WEB_VIEW", "REST"], seen_ch
+            finally:
+                gw_main.list_user_reports_secure = orig_list_fn
+
+            db.update_settings({"auditor_users": sorted(set(orig_auditors + ["auditor51"])), "sync_fr_admin": False})
+            db.save_token(tok51_role, {"user_id": "auditor51", "user_name": "审计51", "roles": ["auditor"], "is_admin": False}, server_id="default", ttl_hours=1)
+            role_hdr = {"Authorization": f"Bearer {tok51_role}"}
+            assert (await client.get("/api/audit/page", headers=role_hdr)).status_code == 200
+            r_rev_set = await client.post("/api/settings", json={"auditor_users": orig_auditors}, headers=adm_hdr)
+            assert r_rev_set.status_code == 200, r_rev_set.text
+            assert (await client.get("/api/audit/page", headers=role_hdr)).status_code in (401, 403)
+
+            ttl_before = db.get_settings().get("token_ttl_hours")
+            r_csrf = await client.post("/api/settings", json={"token_ttl_hours": ttl_before}, headers={**adm_hdr, "Origin": "https://evil.example.com"})
+            assert r_csrf.status_code == 403 and db.get_settings().get("token_ttl_hours") == ttl_before
+            r_csrf_same = await client.post("/api/settings", json={"token_ttl_hours": ttl_before}, headers={**adm_hdr, "Origin": "http://testserver"})
+            assert r_csrf_same.status_code == 200
+            r_csrf_up = await client.post("/api/admin/updates/apply-upload", content=b"PK\x03\x04fake", headers={**adm_hdr, "Origin": "https://evil.example.com"})
+            assert r_csrf_up.status_code == 403
+            r_csrf_rev = await client.post("/api/token/revoke", headers={**adm_hdr, "Sec-Fetch-Site": "cross-site"})
+            assert r_csrf_rev.status_code == 403 and not db.get_token(tok51_admin)["revoked"]
+        finally:
+            db.update_settings({"admin_users": orig_admins, "auditor_users": orig_auditors, "sync_fr_admin": orig_sync})
+            with db._conn() as conn:
+                conn.execute("DELETE FROM unified_report_audit WHERE user_id IN ('u51_pager', 'adm51', 'u51_rl')")
+
+    fd_t, p_t = tempfile.mkstemp(suffix=".db")
+    os.close(fd_t)
+    tdb = GatewayDB(db_path=p_t)
+    try:
+        tdb.write_audit({"user_id": "u51_stat", "channel": "MCP", "action": "query", "latency_ms": 15000, "row_count": 5})
+        tdb.write_audit({"user_id": "u51_stat", "channel": "WEB_ACTION", "action": "report_dwell", "latency_ms": 600000, "row_count": 0})
+        tdb.write_audit({"user_id": "u51_stat", "channel": "WEB_VIEW", "action": "view", "latency_ms": 0, "row_count": 0})
+        st = [r for r in tdb.get_user_behavior_summary(hours=1, limit=50) if r["user_id"] == "u51_stat"][0]
+        assert st["slow_calls"] == 1 and st["avg_ms"] == 15000, st
+
+        tdb.update_settings({"alert_login_fail_threshold": 3, "alert_high_freq_per_5min": 99999, "alert_daily_export_rows": 1})
+        for _ in range(4):
+            tdb.write_audit({"user_id": "mcp_eval", "channel": "AUTH", "action": "login_failed", "client_ip": "9.9.9.9"})
+            tdb.write_audit({"user_id": "real_user_51", "user_name": "压测专用", "channel": "AUTH", "action": "login_failed", "client_ip": "8.8.8.8"})
+        al_no_test = tdb.list_security_alerts()
+        assert not any(a["type"] == "login_bruteforce" for a in al_no_test), al_no_test
+        al_with_test = tdb.list_security_alerts(include_test=True)
+        assert any(a["type"] == "login_bruteforce" for a in al_with_test)
+        for _ in range(12):
+            tdb.write_audit({"user_id": "exp51_u", "channel": "EXPORT", "action": "export_excel_native_stream", "row_count": 0})
+        al_exp = tdb.list_security_alerts()
+        assert any(a["type"] == "bulk_export" and a["user_id"] == "exp51_u" for a in al_exp), al_exp
+    finally:
+        try:
+            Path(p_t).unlink(missing_ok=True)
+        except Exception:
+            pass
+
+    csv_src = ("备注,手机号\r\n\"第一段备注文字\n第二段 \"\"\"引号\"\"\",13812345678\r\n普通行文字,13812345678\r\n").encode("utf-8") * 120
+    rules51 = [{"enabled": True, "name": "手机", "keywords": ["手机号"], "mode": "phone"}]
+
+    async def _collect_csv(chunks):
+        async def _it():
+            for c in chunks:
+                yield c
+        return b"".join([part async for part in sanitizer.mask_csv_chunks_stream(_it(), rules51, True)])
+
+    full_out = await _collect_csv([csv_src])
+    assert b"13812345678" not in full_out
+    for seed in range(12):
+        rnd = random.Random(seed)
+        chunks = []
+        pos = 0
+        while pos < len(csv_src):
+            step = rnd.choice([1, 2, 3, 17, 64, 4096])
+            chunks.append(csv_src[pos:pos + step])
+            pos += step
+        got = await _collect_csv(chunks)
+        assert got == full_out, f"CSV 分块脱敏输出不一致 seed={seed}"
+
+    orig_shared_read = pipeline._shared_cache_read_sync
+    shared_calls = {"n": 0}
+
+    def _counting_shared(_hex, _now_ts):
+        shared_calls["n"] += 1
+        return None
+
+    pipeline._shared_cache_read_sync = _counting_shared
+    try:
+        fetch_calls = {"n": 0}
+
+        async def _fetch_once51():
+            fetch_calls["n"] += 1
+            return {"datasets": [{"columns": ["a"], "rows": [{"a": 1}]}], "title": "51"}
+
+        ck51 = ("test51_singleflight", uuid.uuid4().hex)
+        sem51 = asyncio.Semaphore(8)
+        res = await asyncio.gather(*[
+            pipeline._fetch_live_deduped(ck51, 300, sem51, _fetch_once51, use_shared_cache=True)
+            for _ in range(20)
+        ])
+        assert fetch_calls["n"] == 1 and shared_calls["n"] == 1, (fetch_calls, shared_calls)
+        assert all(r[1] is False for r in res[:1]) and all(r[0] == res[0][0] for r in res)
+    finally:
+        pipeline._shared_cache_read_sync = orig_shared_read
+        pipeline._query_cache.pop(("test51_singleflight", ck51[1]), None)
+
+    print("PASS: 51 审计与监控页全链路/权限撤销/CSRF/脱敏/性能回归全部通过")
+
+
+async def test_52_settings_lock_retention_tz_and_csv_lease() -> None:
+    print("=== [52/52] 设置乐观锁409 + 审计保留天数分批清理 + 时区安全筛选 + CSV跨worker租约去重 ===")
+    import os
+    import tempfile
+    import time
+    import uuid
+    from datetime import datetime, timedelta
+    from pathlib import Path
+
+    import httpx
+    import finereport_mcp.main as gw_main
+    import finereport_mcp.pipeline as pipeline
+    from finereport_mcp.database import GatewayDB, SettingsVersionConflictError, _norm_audit_time
+
+    fd_t, p_t = tempfile.mkstemp(suffix=".db")
+    os.close(fd_t)
+    tdb = GatewayDB(db_path=p_t)
+    try:
+        v0 = tdb.get_settings_version()
+        assert isinstance(v0, int)
+        tdb.update_settings({"cache_ttl_seconds": 301}, expected_version=v0)
+        assert tdb.get_settings_version() == v0 + 1
+        conflict_caught = False
+        try:
+            tdb.update_settings({"cache_ttl_seconds": 399}, expected_version=v0)
+        except SettingsVersionConflictError:
+            conflict_caught = True
+        assert conflict_caught and tdb.get_settings().get("cache_ttl_seconds") == 301 and tdb.get_settings_version() == v0 + 1
+        tdb.update_settings({"cache_ttl_seconds": 302})
+        assert tdb.get_settings_version() == v0 + 2 and "_settings_version" not in tdb.get_settings()
+
+        assert tdb.get_settings().get("audit_retention_days") == 90
+        now_dt = datetime.now()
+        old_s = (now_dt - timedelta(days=100)).strftime("%Y-%m-%d %H:%M:%S")
+        recent_s = (now_dt - timedelta(days=10)).strftime("%Y-%m-%d %H:%M:%S")
+        tdb.write_audit_batch([
+            {"user_id": "ret_old52", "action": "query", "event_time": old_s, "detail": f"old{i}"}
+            for i in range(7)
+        ] + [
+            {"user_id": "ret_new52", "action": "query", "event_time": recent_s, "detail": f"new{i}"}
+            for i in range(5)
+        ])
+        tdb.update_settings({"audit_retention_days": 0})
+        assert tdb.cleanup_old_audit_logs() == 0
+        tdb.update_settings({"audit_retention_days": 30})
+        deleted_n = tdb.cleanup_old_audit_logs(batch_size=2)
+        assert deleted_n == 7, deleted_n
+        with tdb._conn() as conn:
+            cnt_old = conn.execute("SELECT COUNT(*) FROM unified_report_audit WHERE user_id='ret_old52'").fetchone()[0]
+            cnt_new = conn.execute("SELECT COUNT(*) FROM unified_report_audit WHERE user_id='ret_new52'").fetchone()[0]
+        assert cnt_old == 0 and cnt_new == 5, (cnt_old, cnt_new)
+        bad_ret_ok = False
+        try:
+            tdb.update_settings({"audit_retention_days": -1})
+        except ValueError:
+            bad_ret_ok = True
+        assert bad_ret_ok
+
+        naive_a = _norm_audit_time("2026-12-31T10:00", False)
+        naive_b = _norm_audit_time("2026-12-31T10:00", True)
+        assert naive_a == "2026-12-31 10:00:00" and naive_b == "2026-12-31 10:00:59", (naive_a, naive_b)
+        orig_tz_env = os.environ.get("TZ")
+        try:
+            if hasattr(time, "tzset"):
+                os.environ["TZ"] = "UTC"
+                time.tzset()
+                conv_a = _norm_audit_time("2026-12-31T10:00:00+08:00", False)
+                conv_b = _norm_audit_time("2026-12-31T10:00+08:00", True)
+                conv_z = _norm_audit_time("2026-12-31T02:00:00.000Z", False)
+                assert conv_a == "2026-12-31 02:00:00", conv_a
+                assert conv_b == "2026-12-31 02:00:59", conv_b
+                assert conv_z == "2026-12-31 02:00:00", conv_z
+        finally:
+            if orig_tz_env is None:
+                os.environ.pop("TZ", None)
+            else:
+                os.environ["TZ"] = orig_tz_env
+            if hasattr(time, "tzset"):
+                time.tzset()
+    finally:
+        try:
+            Path(p_t).unlink(missing_ok=True)
+        except Exception:
+            pass
+
+    db = gw_main.db
+    tok52 = "frmcp_test52_adm_" + uuid.uuid4().hex[:10]
+    db.save_token(tok52, {"user_id": "adm52", "user_name": "管理52", "roles": ["admin"], "is_admin": True}, server_id="default", ttl_hours=1)
+    ah = {"Authorization": f"Bearer {tok52}"}
+    orig_cache_ttl = db.get_settings().get("cache_ttl_seconds")
+    transport = httpx.ASGITransport(app=gw_main.app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+        try:
+            r_g = await client.get("/api/settings", headers=ah)
+            assert r_g.status_code == 200
+            ver1 = r_g.json()["settings_version"]
+            assert isinstance(ver1, int) and "settings_version" not in (db.get_settings() or {})
+            r_p = await client.post("/api/settings", json={"cache_ttl_seconds": orig_cache_ttl}, headers={**ah, "X-Settings-Version": str(ver1)})
+            assert r_p.status_code == 200 and r_p.json()["settings_version"] == ver1 + 1, r_p.text
+            r_stale = await client.post("/api/settings", json={"cache_ttl_seconds": orig_cache_ttl}, headers={**ah, "X-Settings-Version": str(ver1)})
+            assert r_stale.status_code == 409, r_stale.text
+            r_body_ver = await client.post("/api/settings", json={"_settings_version": ver1, "cache_ttl_seconds": orig_cache_ttl}, headers=ah)
+            assert r_body_ver.status_code == 409, r_body_ver.text
+            r_bad_ver = await client.post("/api/settings", json={"cache_ttl_seconds": orig_cache_ttl}, headers={**ah, "X-Settings-Version": "abc"})
+            assert r_bad_ver.status_code == 400
+            r_no_ver = await client.post("/api/settings", json={"cache_ttl_seconds": orig_cache_ttl}, headers=ah)
+            assert r_no_ver.status_code == 200
+        finally:
+            db.update_settings({"cache_ttl_seconds": orig_cache_ttl})
+
+    info52 = {"user_id": "csv_u52", "user_name": "CSV租约52", "roles": ["user"], "server_id": "default", "fr_auth_token": "jwt_csv52"}
+    entry52 = "cpt_csv_lease_test52"
+    target52 = {"entry_id": entry52, "name": "CSV租约52表", "path": "test/csv52.cpt", "report_type": "cpt", "folder": "测试", "query_mode": "excel_export"}
+    csv_bytes52 = ("地区,金额\n" + "".join(f"华东{i},{i}\n" for i in range(2000))).encode("utf-8")
+    st52 = {"open": 0, "pace": 0.0, "slices": None}
+
+    async def _fake_fetch52(*_a, **_kw):
+        return [target52]
+
+    async def _fake_res52(_ti, _srv, _tgt, params, expand_all=None):
+        return dict(params or {}), []
+
+    async def _fake_open52(**kw):
+        assert kw.get("fmt") == "csv"
+        st52["open"] += 1
+
+        async def _g():
+            try:
+                if st52["slices"]:
+                    for s in st52["slices"]:
+                        yield csv_bytes52[s[0]:s[1]]
+                        if st52["pace"]:
+                            await asyncio.sleep(st52["pace"])
+                else:
+                    yield csv_bytes52
+            finally:
+                pass
+
+        return "test52.csv", "text/csv; charset=utf-8", _g()
+
+    orig_f52 = pipeline.fetch_user_reports
+    orig_o52 = pipeline.open_native_excel_export_stream
+    orig_r52 = pipeline.resolve_biz_params
+    pipeline.fetch_user_reports = _fake_fetch52
+    pipeline.open_native_excel_export_stream = _fake_open52
+    pipeline.resolve_biz_params = _fake_res52
+    pipeline._tree_cache.clear()
+    pipeline._export_cache_clear()
+
+    async def _drain52(g):
+        return b"".join([c async for c in g])
+
+    try:
+        max_exp52 = int(db.get_settings().get("max_concurrent_exports", 12))
+        sem52 = pipeline._get_export_semaphore(max_exp52)
+        sv0 = sem52._value
+        st52["slices"] = [(i, min(i + 8192, len(csv_bytes52))) for i in range(0, len(csv_bytes52), 8192)]
+        st52["pace"] = 0.004
+        st52["open"] = 0
+        pipeline._export_cache_clear()
+
+        _, _, g1, _ = await pipeline.prepare_export_excel_stream_secure(
+            token_info=info52, entry_id=entry52, raw_params={"case": "conc"}, channel="EXPORT", fmt="csv"
+        )
+        p1 = b""
+        for _ in range(3):
+            p1 += await g1.__anext__()
+        assert p1 and sem52._value == sv0 - 1
+
+        t2 = asyncio.create_task(pipeline.prepare_export_excel_stream_secure(
+            token_info=info52, entry_id=entry52, raw_params={"case": "conc"}, channel="EXPORT", fmt="csv"
+        ))
+        await asyncio.sleep(0.3)
+        assert not t2.done() and st52["open"] == 1, (t2.done(), st52["open"])
+        rest1 = await _drain52(g1)
+        r1_all = p1 + rest1
+        await g1.aclose()
+        _, _, g2_inner, _ = await t2
+        r2_all = await _drain52(g2_inner)
+        await g2_inner.aclose()
+        assert r1_all == csv_bytes52 and r2_all == csv_bytes52 and st52["open"] == 1, (len(r1_all), len(r2_all), st52["open"])
+        assert sem52._value == sv0
+
+        pipeline._export_cache_clear()
+        st52["pace"] = 0.0
+        st52["slices"] = [(i, min(i + 4096, len(csv_bytes52))) for i in range(0, len(csv_bytes52), 4096)]
+        st52["open"] = 0
+        _, _, ga, _ = await pipeline.prepare_export_excel_stream_secure(
+            token_info=info52, entry_id=entry52, raw_params={"case": "abort"}, channel="EXPORT", fmt="csv"
+        )
+        first_c = await ga.__anext__()
+        assert first_c
+        await ga.aclose()
+        assert sem52._value == sv0, (sem52._value, sv0)
+        with db._conn() as conn:
+            lease_left52 = conn.execute("SELECT COUNT(*) FROM runtime_guard_state WHERE guard_key LIKE 'exlease:%'").fetchone()[0]
+        assert lease_left52 == 0, lease_left52
+
+        _, _, gb, _ = await pipeline.prepare_export_excel_stream_secure(
+            token_info=info52, entry_id=entry52, raw_params={"case": "abort"}, channel="EXPORT", fmt="csv"
+        )
+        full_b = await _drain52(gb)
+        await gb.aclose()
+        assert full_b == csv_bytes52 and st52["open"] == 2, (len(full_b), st52["open"])
+    finally:
+        pipeline.fetch_user_reports = orig_f52
+        pipeline.open_native_excel_export_stream = orig_o52
+        pipeline.resolve_biz_params = orig_r52
+        pipeline._export_cache_clear()
+        pipeline._tree_cache.clear()
+
+    print("PASS: 52 乐观锁/审计保留清理/时区偏移/CSV跨进程租约去重全部离线验证通过")
 
 
 if __name__ == "__main__":

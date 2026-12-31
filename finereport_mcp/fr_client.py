@@ -235,6 +235,7 @@ async def _open_cpt_session_and_submit(
     fr_auth_token: str,
     clean_params: Dict[str, Any],
     timings: Optional[Dict[str, Any]] = None,
+    dialog_timeout: Optional[float] = None,
 ) -> str:
     """复刻帆软浏览器原生会话提交流程：加载报表会话 -> POST fr_dialog(parameters_d) -> check_register。
 
@@ -255,7 +256,7 @@ async def _open_cpt_session_and_submit(
         raise _html_failure_exception(r0.text or "", non_login_as_auth=False)
     sid = m.group(1)
     try:
-        return await _submit_cpt_params_and_check(client, base, sid, fr_auth_token, headers, clean_params, timings=timings)
+        return await _submit_cpt_params_and_check(client, base, sid, fr_auth_token, headers, clean_params, timings=timings, dialog_timeout=dialog_timeout)
     except BaseException:
 
         try:
@@ -274,6 +275,7 @@ async def _submit_cpt_params_and_check(
     headers: Dict[str, str],
     clean_params: Dict[str, Any],
     timings: Optional[Dict[str, Any]] = None,
+    dialog_timeout: Optional[float] = None,
 ) -> str:
     h = dict(headers, sessionID=sid)
     biz = _strip_control_params(clean_params)
@@ -284,7 +286,7 @@ async def _submit_cpt_params_and_check(
         params={"op": "fr_dialog", "cmd": "parameters_d"},
         data={"__parameters__": _fr_parameters_payload(biz), "sessionID": sid},
         headers=h,
-        timeout=30.0,
+        timeout=max(5.0, float(dialog_timeout)) if dialog_timeout else 30.0,
     )
     if timings is not None:
         try:
@@ -1125,37 +1127,40 @@ async def inspect_report_params(
             if not m:
                 raise FRClientError(f"未能从 FVS 页面提取 sessionID: {path}")
             sid = m.group(1)
-            sid_headers = _fr_auth_headers(fr_auth_token, {"sessionID": sid})
+            try:
+                sid_headers = _fr_auth_headers(fr_auth_token, {"sessionID": sid})
 
-            p_resp = await client.get(
-                f"{base}/view/duchamp/parameters/names",
-                params={"sessionID": sid},
-                headers=sid_headers,
-            )
-            param_names = p_resp.json() if p_resp.status_code == 200 else []
-            parameters = [
-                {"name": str(n), "type": "fvs_param", "default_value": ""}
-                for n in (param_names if isinstance(param_names, list) else [])
-            ]
+                p_resp = await client.get(
+                    f"{base}/view/duchamp/parameters/names",
+                    params={"sessionID": sid},
+                    headers=sid_headers,
+                )
+                param_names = p_resp.json() if p_resp.status_code == 200 else []
+                parameters = [
+                    {"name": str(n), "type": "fvs_param", "default_value": ""}
+                    for n in (param_names if isinstance(param_names, list) else [])
+                ]
 
-            w_resp = await client.get(
-                f"{base}/view/duchamp/widgets",
-                params={"sessionID": sid},
-                headers=sid_headers,
-            )
-            widgets_payload = w_resp.json() if w_resp.status_code == 200 else {}
-            widget_summaries, formula_items = _extract_fvs_widgets_and_formulas(widgets_payload)
-            return {
-                "entry_id": report_entry["entry_id"],
-                "name": report_entry["name"],
-                "path": path,
-                "report_type": report_type,
-                "query_mode": "fvs_duchamp",
-                "parameters": parameters,
-                "widgets": widget_summaries,
-                "formula_count": len(formula_items),
-                "page_names": widgets_payload.get("pageNames") or [],
-            }
+                w_resp = await client.get(
+                    f"{base}/view/duchamp/widgets",
+                    params={"sessionID": sid},
+                    headers=sid_headers,
+                )
+                widgets_payload = w_resp.json() if w_resp.status_code == 200 else {}
+                widget_summaries, formula_items = _extract_fvs_widgets_and_formulas(widgets_payload)
+                return {
+                    "entry_id": report_entry["entry_id"],
+                    "name": report_entry["name"],
+                    "path": path,
+                    "report_type": report_type,
+                    "query_mode": "fvs_duchamp",
+                    "parameters": parameters,
+                    "widgets": widget_summaries,
+                    "formula_count": len(formula_items),
+                    "page_names": widgets_payload.get("pageNames") or [],
+                }
+            finally:
+                await _close_cpt_session_quiet(client, base, sid, fr_auth_token)
 
         sid = None
         try:
@@ -1306,161 +1311,164 @@ async def query_report_live(
             if not m:
                 raise FRClientError(f"未能从 FVS 页面提取 sessionID: {path}")
             sid = m.group(1)
-            sid_headers = _fr_auth_headers(fr_auth_token, {"sessionID": sid})
+            try:
+                sid_headers = _fr_auth_headers(fr_auth_token, {"sessionID": sid})
 
-            p_resp = await client.get(
-                f"{base}/view/duchamp/parameters/names",
-                params={"sessionID": sid},
-                headers=sid_headers,
-            )
-            param_names = p_resp.json() if p_resp.status_code == 200 else []
-
-            w_resp = await client.get(
-                f"{base}/view/duchamp/widgets",
-                params={"sessionID": sid},
-                headers=sid_headers,
-            )
-            widgets_payload = w_resp.json() if w_resp.status_code == 200 else {}
-            widget_summaries, formula_items = _extract_fvs_widgets_and_formulas(widgets_payload)
-
-            eval_results: Dict[str, Any] = {}
-            if formula_items:
-                configs = [
-                    {
-                        "type": "formula",
-                        "key": fi["key"],
-                        "columns": [{"formula": fi["fx"]}],
-                    }
-                    for fi in formula_items
-                ]
-                form_body = urllib.parse.urlencode({
-                    "sessionID": sid,
-                    "configs": json.dumps(configs, ensure_ascii=False),
-                })
-                c_resp = await client.post(
-                    f"{base}/view/duchamp/compute/attribute",
-                    content=form_body,
-                    headers=_fr_auth_headers(
-                        fr_auth_token,
-                        {
-                            "sessionID": sid,
-                            "Content-Type": "application/x-www-form-urlencoded",
-                        },
-                    ),
+                p_resp = await client.get(
+                    f"{base}/view/duchamp/parameters/names",
+                    params={"sessionID": sid},
+                    headers=sid_headers,
                 )
-                if c_resp.status_code == 200:
-                    try:
-                        c_data = c_resp.json()
-                        if isinstance(c_data, dict):
-                            if isinstance(c_data.get("result"), dict):
-                                eval_results = c_data["result"]
-                            elif isinstance(c_data.get("data"), dict):
-                                eval_results = c_data["data"]
-                            else:
-                                eval_results = c_data
-                    except Exception:
-                        eval_results = {}
+                param_names = p_resp.json() if p_resp.status_code == 200 else []
 
-            rows: List[Dict[str, Any]] = []
-            kpi_rows: List[Dict[str, Any]] = []
-            catalog_rows: List[Dict[str, Any]] = []
-            for fi in formula_items:
-                val = eval_results.get(fi["key"])
-                if isinstance(val, list) and len(val) == 1:
-                    val = val[0]
-                if isinstance(val, dict) and "value" in val:
-                    val = val["value"]
-                kpi_rows.append({
-                    "page": fi["page"],
-                    "widget_name": fi["display_name"],
-                    "value": val,
-                    "formula": fi["fx"],
-                })
-                rows.append({
-                    "类型": "KPI公式",
-                    "页面": fi["page"],
-                    "组件名称": fi["display_name"],
-                    "指标/标签": fi["label"],
-                    "实时值": val,
-                    "说明": fi["fx"],
-                })
+                w_resp = await client.get(
+                    f"{base}/view/duchamp/widgets",
+                    params={"sessionID": sid},
+                    headers=sid_headers,
+                )
+                widgets_payload = w_resp.json() if w_resp.status_code == 200 else {}
+                widget_summaries, formula_items = _extract_fvs_widgets_and_formulas(widgets_payload)
 
-            for ws in widget_summaries:
-                wtype = str(ws.get("type", ""))
-                if (
-                    wtype.startswith("d-workbook")
-                    or wtype.startswith("d-chart")
-                    or "table" in wtype.lower()
-                    or "chart" in wtype.lower()
-                ):
-                    note = "数据表格组件" if "workbook" in wtype or "table" in wtype.lower() else "图表可视化组件"
-                    catalog_rows.append({
-                        "page": ws["page"],
-                        "widget_name": ws["name"],
-                        "widget_type": wtype,
-                        "display_name": ws["displayName"],
-                        "note": note,
+                eval_results: Dict[str, Any] = {}
+                if formula_items:
+                    configs = [
+                        {
+                            "type": "formula",
+                            "key": fi["key"],
+                            "columns": [{"formula": fi["fx"]}],
+                        }
+                        for fi in formula_items
+                    ]
+                    form_body = urllib.parse.urlencode({
+                        "sessionID": sid,
+                        "configs": json.dumps(configs, ensure_ascii=False),
+                    })
+                    c_resp = await client.post(
+                        f"{base}/view/duchamp/compute/attribute",
+                        content=form_body,
+                        headers=_fr_auth_headers(
+                            fr_auth_token,
+                            {
+                                "sessionID": sid,
+                                "Content-Type": "application/x-www-form-urlencoded",
+                            },
+                        ),
+                    )
+                    if c_resp.status_code == 200:
+                        try:
+                            c_data = c_resp.json()
+                            if isinstance(c_data, dict):
+                                if isinstance(c_data.get("result"), dict):
+                                    eval_results = c_data["result"]
+                                elif isinstance(c_data.get("data"), dict):
+                                    eval_results = c_data["data"]
+                                else:
+                                    eval_results = c_data
+                        except Exception:
+                            eval_results = {}
+
+                rows: List[Dict[str, Any]] = []
+                kpi_rows: List[Dict[str, Any]] = []
+                catalog_rows: List[Dict[str, Any]] = []
+                for fi in formula_items:
+                    val = eval_results.get(fi["key"])
+                    if isinstance(val, list) and len(val) == 1:
+                        val = val[0]
+                    if isinstance(val, dict) and "value" in val:
+                        val = val["value"]
+                    kpi_rows.append({
+                        "page": fi["page"],
+                        "widget_name": fi["display_name"],
+                        "value": val,
+                        "formula": fi["fx"],
                     })
                     rows.append({
-                        "类型": "数据组件",
-                        "页面": ws["page"],
-                        "组件名称": ws["displayName"],
-                        "指标/标签": ws["name"],
-                        "实时值": wtype,
-                        "说明": note,
+                        "类型": "KPI公式",
+                        "页面": fi["page"],
+                        "组件名称": fi["display_name"],
+                        "指标/标签": fi["label"],
+                        "实时值": val,
+                        "说明": fi["fx"],
                     })
 
-            if not rows:
                 for ws in widget_summaries:
-                    catalog_rows.append({
-                        "page": ws["page"],
-                        "widget_name": ws["name"],
-                        "widget_type": str(ws.get("type", "")),
-                        "display_name": ws["displayName"],
-                        "note": "FVS 组件",
+                    wtype = str(ws.get("type", ""))
+                    if (
+                        wtype.startswith("d-workbook")
+                        or wtype.startswith("d-chart")
+                        or "table" in wtype.lower()
+                        or "chart" in wtype.lower()
+                    ):
+                        note = "数据表格组件" if "workbook" in wtype or "table" in wtype.lower() else "图表可视化组件"
+                        catalog_rows.append({
+                            "page": ws["page"],
+                            "widget_name": ws["name"],
+                            "widget_type": wtype,
+                            "display_name": ws["displayName"],
+                            "note": note,
+                        })
+                        rows.append({
+                            "类型": "数据组件",
+                            "页面": ws["page"],
+                            "组件名称": ws["displayName"],
+                            "指标/标签": ws["name"],
+                            "实时值": wtype,
+                            "说明": note,
+                        })
+
+                if not rows:
+                    for ws in widget_summaries:
+                        catalog_rows.append({
+                            "page": ws["page"],
+                            "widget_name": ws["name"],
+                            "widget_type": str(ws.get("type", "")),
+                            "display_name": ws["displayName"],
+                            "note": "FVS 组件",
+                        })
+                        rows.append({
+                            "类型": "大屏组件",
+                            "页面": ws["page"],
+                            "组件名称": ws["displayName"],
+                            "指标/标签": ws["name"],
+                            "实时值": ws["type"],
+                            "说明": "FVS 组件",
+                        })
+
+                datasets: List[Dict[str, Any]] = []
+                if kpi_rows:
+                    datasets.append({
+                        "name": "实时计算指标(KPI)",
+                        "kind": "kpi",
+                        "columns": ["page", "widget_name", "value", "formula"],
+                        "rows": kpi_rows,
+                        "row_count": len(kpi_rows),
+                        "total_rows": len(kpi_rows),
+                        "truncated": False,
                     })
-                    rows.append({
-                        "类型": "大屏组件",
-                        "页面": ws["page"],
-                        "组件名称": ws["displayName"],
-                        "指标/标签": ws["name"],
-                        "实时值": ws["type"],
-                        "说明": "FVS 组件",
+                if catalog_rows:
+                    datasets.append({
+                        "name": "看板组件清单",
+                        "kind": "widget_catalog",
+                        "columns": ["page", "widget_name", "widget_type", "display_name", "note"],
+                        "rows": catalog_rows,
+                        "row_count": len(catalog_rows),
+                        "total_rows": len(catalog_rows),
+                        "truncated": False,
                     })
 
-            datasets: List[Dict[str, Any]] = []
-            if kpi_rows:
-                datasets.append({
-                    "name": "实时计算指标(KPI)",
-                    "kind": "kpi",
-                    "columns": ["page", "widget_name", "value", "formula"],
-                    "rows": kpi_rows,
-                    "row_count": len(kpi_rows),
-                    "total_rows": len(kpi_rows),
-                    "truncated": False,
-                })
-            if catalog_rows:
-                datasets.append({
-                    "name": "看板组件清单",
-                    "kind": "widget_catalog",
-                    "columns": ["page", "widget_name", "widget_type", "display_name", "note"],
-                    "rows": catalog_rows,
-                    "row_count": len(catalog_rows),
-                    "total_rows": len(catalog_rows),
-                    "truncated": False,
-                })
-
-            preview_url = f"{base}/view/duchamp?viewlet={urllib.parse.quote(path)}"
-            return {
-                "datasets": datasets,
-                "rows": rows,
-                "report_title": report_entry["name"],
-                "source": "LIVE_FR_11.5_FVS",
-                "query_mode": "fvs_duchamp",
-                "preview_url": preview_url,
-                "parameters": param_names if isinstance(param_names, list) else [],
-                "page_names": widgets_payload.get("pageNames") or [],
-            }
+                preview_url = f"{base}/view/duchamp?viewlet={urllib.parse.quote(path)}"
+                return {
+                    "datasets": datasets,
+                    "rows": rows,
+                    "report_title": report_entry["name"],
+                    "source": "LIVE_FR_11.5_FVS",
+                    "query_mode": "fvs_duchamp",
+                    "preview_url": preview_url,
+                    "parameters": param_names if isinstance(param_names, list) else [],
+                    "page_names": widgets_payload.get("pageNames") or [],
+                }
+            finally:
+                await _close_cpt_session_quiet(client, base, sid, fr_auth_token)
 
         max_bytes = max(1, int(max_parse_mb or 20)) * 1024 * 1024
         timeout = httpx.Timeout(connect=10.0, read=36.0, write=20.0, pool=10.0)
@@ -1576,7 +1584,7 @@ async def open_native_excel_export_stream(
         else _TimeoutClientProxy(_get_pooled_fr_client(follow_redirects=False), timeout)
     )
     try:
-        sid = await _open_cpt_session_and_submit(client, base, path, fr_auth_token, clean_params, timings=timings)
+        sid = await _open_cpt_session_and_submit(client, base, path, fr_auth_token, clean_params, timings=timings, dialog_timeout=max(30.0, min(float(timeout_seconds or 300.0), 120.0)))
     except BaseException:
         if close_pool_client:
             await client.aclose()

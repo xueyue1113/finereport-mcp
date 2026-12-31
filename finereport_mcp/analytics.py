@@ -83,6 +83,27 @@ def get_sensitive_columns(
     return {col for col in columns if match_rule_for_field(col, mask_rules)}
 
 
+def _safe_cmp_float(val: Any) -> Optional[float]:
+    """仅对不会丢失有效精度的数值做浮点比较；超过 15 位有效数字的长编号按字符串比较防串号。"""
+    if isinstance(val, bool) or val is None:
+        return None
+    if isinstance(val, int):
+        return float(val) if abs(val) <= 999999999999999 else None
+    s = str(val).strip()
+    if re.fullmatch(r"[+-]?\d+", s):
+        digits = s.lstrip("+-").lstrip("0") or "0"
+        if len(digits) > 15:
+            return None
+        try:
+            return float(s)
+        except ValueError:
+            return None
+    f = _to_float(s)
+    if f is not None and math.isfinite(f) and abs(f) < 1e15:
+        return f
+    return None
+
+
 _DATE_YMD8_RE = re.compile(r"(19|20)\d{2}(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01])")
 _CODE_NAME_KEYWORDS = (
     "编码", "代码", "编号", "单号", "工号", "卡号", "账号", "手机号", "手机", "电话",
@@ -447,31 +468,35 @@ def _compile_filter(flt: Dict[str, Any], available_cols: Set[str], columns: List
         return lambda row: not _is_empty(row.get(col)), {"column": col, "op": op, "value": None}
 
     if op == "eq":
-        rf = _to_float(val)
+        rf = _safe_cmp_float(val)
         vs = str(val).strip() if val is not None else ""
         def _pred(row: Dict[str, Any]) -> bool:
             lv = row.get(col)
             if _is_empty(lv):
                 return False
+            if str(lv).strip() == vs:
+                return True
             if rf is not None:
-                lf = _to_float(lv)
+                lf = _safe_cmp_float(lv)
                 if lf is not None:
                     return abs(lf - rf) < 1e-9
-            return str(lv).strip() == vs
+            return False
         return _pred, {"column": col, "op": op, "value": val}
 
     if op == "neq":
-        rf = _to_float(val)
+        rf = _safe_cmp_float(val)
         vs = str(val).strip() if val is not None else ""
         def _pred(row: Dict[str, Any]) -> bool:
             lv = row.get(col)
             if _is_empty(lv):
                 return True
+            if str(lv).strip() == vs:
+                return False
             if rf is not None:
-                lf = _to_float(lv)
+                lf = _safe_cmp_float(lv)
                 if lf is not None:
                     return abs(lf - rf) >= 1e-9
-            return str(lv).strip() != vs
+            return True
         return _pred, {"column": col, "op": op, "value": val}
 
     if op in ("gt", "gte", "lt", "lte"):
@@ -500,7 +525,7 @@ def _compile_filter(flt: Dict[str, Any], available_cols: Set[str], columns: List
     if op == "in":
         items = val if isinstance(val, (list, tuple, set)) else [val]
         str_set = {str(x).strip() for x in items if x is not None}
-        num_set = {f for f in (_to_float(x) for x in items) if f is not None}
+        num_set = sorted({f for f in (_safe_cmp_float(x) for x in items) if f is not None})
         def _pred(row: Dict[str, Any]) -> bool:
             lv = row.get(col)
             if _is_empty(lv):
@@ -508,7 +533,7 @@ def _compile_filter(flt: Dict[str, Any], available_cols: Set[str], columns: List
             if str(lv).strip() in str_set:
                 return True
             if num_set:
-                lf = _to_float(lv)
+                lf = _safe_cmp_float(lv)
                 if lf is not None and any(abs(lf - nf) < 1e-9 for nf in num_set):
                     return True
             return False

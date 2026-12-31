@@ -13,6 +13,7 @@ services:
       - BOOTSTRAP_ADMIN_USERS=${BOOTSTRAP_ADMIN_USERS:-admin}
       - TOKEN_ENCRYPTION_KEY=${TOKEN_ENCRYPTION_KEY:-}
       - FR_MCP_WORKERS=${FR_MCP_WORKERS:-1}
+      - TZ=${TZ:-Asia/Shanghai}
     extra_hosts:
       - "host.docker.internal:host-gateway"
     restart: unless-stopped

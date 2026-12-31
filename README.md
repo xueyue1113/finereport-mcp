@@ -85,7 +85,7 @@ flowchart LR
 - **多 Worker 加密共享缓存**：在 `--workers N` 模式下，基于 SQLite WAL、Fernet 加密的 `shared_query_cache`、SWR（Stale-While-Revalidate）与 singleflight 合并回源请求，兼顾吞吐量与一致性。
 - **Fernet + SHA-256 零明文存储**：网关令牌仅存 SHA-256 哈希，FineReport JWT 与开放平台密钥使用 Fernet（`enc:...`）落盘加密，敏感字段先脱敏再计算统计画像，且对 `analyze_report` 实施敏感列侧信道拦截。
 - **双层审计、防篡改水印与 Fail-Closed 503**：覆盖 `WEB_VIEW`、`WEB_QUERY`、`WEB_EXPORT`、`WEB_WRITE`、`WEB_ACTION`、`MCP`、`REST` 全链路；内置浏览器端可见水印配置；审计队列异常时自动触发 Fail-Closed `503` 熔断。
-- **零构建零 CDN Web 门户**：纯原生 `static/index.html`，无 Node.js 构建链、无外网 CDN 依赖，适合政企内网离线部署。
+- **零构建零 CDN Web 门户**：纯原生 HTML（`static/index.html`）+ 外部 CSS（`static/css/`）+ 外部 JS（`static/js/`），无 Node.js 构建链、无外网 CDN 依赖，支持多套界面风格与本机 Logo 替换，适合政企内网离线部署。
 - **在线 / 离线热更新与 45s 自动回滚**：内置 `updater.py` 支持校验 SHA-256、防 zip-slip / 符号链接、`compile()` 预检、独立进程启动，并在 45 秒内未通过 `/api/health` 时自动回滚。
 
 ---

@@ -44,7 +44,7 @@ _request_ctx: contextvars.ContextVar[Optional[Dict[str, Any]]] = contextvars.Con
     "finereport_mcp_request_ctx", default=None
 )
 _stdio_ctx: Optional[Dict[str, Any]] = None
-_mcp_upstream_reauth: contextvars.ContextVar[bool] = contextvars.ContextVar("fr_mcp_upstream_reauth", default=False)
+_mcp_upstream_reauth: contextvars.ContextVar[Optional[Dict[str, bool]]] = contextvars.ContextVar("fr_mcp_upstream_reauth", default=None)
 _REAUTH_AUDIT_LAST: Dict[str, float] = {}
 
 
@@ -122,6 +122,14 @@ async def _audit_mcp_action(
         pass
 
 
+def _flag_upstream_reauth() -> None:
+    st = _mcp_upstream_reauth.get()
+    if isinstance(st, dict):
+        st["v"] = True
+    else:
+        _mcp_upstream_reauth.set({"v": True})
+
+
 def _tool_boundary(fn):
     @functools.wraps(fn)
     async def wrapper(*args, **kwargs):
@@ -135,7 +143,7 @@ def _tool_boundary(fn):
         try:
             return await fn(*args, **kwargs)
         except UpstreamReauthRequiredError as exc:
-            _mcp_upstream_reauth.set(True)
+            _flag_upstream_reauth()
             raise ToolError(str(exc)) from exc
         except ToolError as exc:
             await _audit_fail(exc, str(exc))
@@ -143,7 +151,7 @@ def _tool_boundary(fn):
         except HTTPException as exc:
             msg = f"[{exc.status_code}] {exc.detail}"
             if exc.status_code == 401 and mcp_request_ctx.get():
-                _mcp_upstream_reauth.set(True)
+                _flag_upstream_reauth()
             await _audit_fail(exc, msg)
             raise ToolError(msg) from exc
         except asyncio.TimeoutError as exc:
@@ -304,7 +312,7 @@ def _make_preview_url(entry_id: str, params: Optional[Dict[str, Any]], ctx: Dict
         return f"{url}?{qs}" if qs else url
     ticket = db.cipher.sign_ticket(
         {"k": "view", "e": str(entry_id), "u": str(info.get("user_id") or ""), "h": t_hash},
-        ttl_seconds=VIEW_TICKET_TTL_SECONDS,
+        ttl_seconds=max(1800, int(db.get_settings().get("view_ticket_ttl_minutes", 120) or 120) * 60),
     )
     url = f"{base}/api/v1/view/{urllib.parse.quote(str(entry_id), safe='')}?vt={urllib.parse.quote(ticket)}"
     return f"{url}&{qs}" if qs else url
@@ -805,7 +813,7 @@ async def ask_report(
             auto_params[ap_k] = ap_v
             header_lines.append(f"> 已按参数值自动填参：{ap_k} = {ap_v}（来自下拉选项匹配，避免空参全量慢查）")
     header = "\n".join(header_lines)
-    gate_ask = _check_multi_table_gate(ctx, chosen["entry_id"], user_requested_multi)
+    gate_ask = await asyncio.to_thread(_check_multi_table_gate, ctx, chosen["entry_id"], user_requested_multi)
     if gate_ask:
         return gate_ask
     use_analysis = bool(filters or group_by or metrics or sort_by)
@@ -1203,7 +1211,7 @@ async def query_report(
     """查单张报表概况（已确认 entry_id 时调用）。禁止跨表轮询试表或清空参数全表重跑。"""
     ctx = _get_ctx()
     await _ensure_cpt_report(ctx, entry_id)
-    gate_msg = _check_multi_table_gate(ctx, entry_id, user_requested_multi)
+    gate_msg = await asyncio.to_thread(_check_multi_table_gate, ctx, entry_id, user_requested_multi)
     if gate_msg:
         return gate_msg
     res = await _query_core(ctx, entry_id, params=params, refresh=refresh, expand_all=expand_all, raw_passthrough=raw_passthrough, skip_ensure=True)
@@ -1279,7 +1287,7 @@ async def analyze_report(
     """对已确认报表做全量精确筛选、分组汇总与 Top-N 排名。列名用报表字段名；多区块不支持 group_by，改用 export_report。"""
     ctx = _get_ctx()
     await _ensure_cpt_report(ctx, entry_id)
-    gate_msg = _check_multi_table_gate(ctx, entry_id, user_requested_multi)
+    gate_msg = await asyncio.to_thread(_check_multi_table_gate, ctx, entry_id, user_requested_multi)
     if gate_msg:
         return gate_msg
     try:
@@ -1568,7 +1576,12 @@ async def _resolve_gateway_token_from_credentials(
     cached = _CRED_CACHE.get(cache_key)
     if cached:
         info = db.get_token(cached)
-        if info and not info["revoked"] and exp_valid(info.get("expires_at", "")):
+        if (
+            info
+            and not info["revoked"]
+            and exp_valid(info.get("expires_at", ""))
+            and not db.is_token_reauth_required(str(info.get("token_hash") or ""))
+        ):
             return cached, None, 200
         _CRED_CACHE.pop(cache_key, None)
 
@@ -1580,7 +1593,12 @@ async def _resolve_gateway_token_from_credentials(
         cached2 = _CRED_CACHE.get(cache_key)
         if cached2:
             info2 = db.get_token(cached2)
-            if info2 and not info2["revoked"] and exp_valid(info2.get("expires_at", "")):
+            if (
+                info2
+                and not info2["revoked"]
+                and exp_valid(info2.get("expires_at", ""))
+                and not db.is_token_reauth_required(str(info2.get("token_hash") or ""))
+            ):
                 return cached2, None, 200
             _CRED_CACHE.pop(cache_key, None)
         raw_token, err, status = await _login_and_issue_gateway_token(
@@ -1648,7 +1666,6 @@ class _MCPAuthASGIApp:
                 token_info = await asyncio.to_thread(_validate_bearer_token, auth_header)
         else:
             token_info = None
-        from_password = False
         err_status = 401
         err_detail = "未授权：缺少或无效的 Bearer Token / 账密"
 
@@ -1663,7 +1680,6 @@ class _MCPAuthASGIApp:
                 if raw_tok:
                     gateway_token = raw_tok
                     token_info = db.get_token(raw_tok)
-                    from_password = True
                     err_status = 401
                     err_detail = ""
 
@@ -1691,10 +1707,8 @@ class _MCPAuthASGIApp:
             return
 
         t_hash = str(token_info.get("token_hash") or "")
-        if t_hash and not from_password:
-            hit_reauth, reauth_val = db.is_token_reauth_cached_fast(t_hash)
-            if not hit_reauth:
-                reauth_val = await asyncio.to_thread(db.is_token_reauth_required, t_hash)
+        if t_hash and await asyncio.to_thread(db.is_token_reauth_required, t_hash):
+            reauth_val = True
         else:
             reauth_val = False
         if reauth_val:
@@ -1735,7 +1749,8 @@ class _MCPAuthASGIApp:
 
         set_audit_context(prefix=token_info.get("token_prefix") or "")
         mcp_tok = mcp_request_ctx.set(True)
-        reauth_tok = _mcp_upstream_reauth.set(False)
+        reauth_state: Dict[str, bool] = {"v": False}
+        reauth_tok = _mcp_upstream_reauth.set(reauth_state)
         pending_start: List[Any] = []
 
         async def _wrapped_send(message):
@@ -1744,7 +1759,7 @@ class _MCPAuthASGIApp:
                 return
             if message["type"] == "http.response.body":
                 if pending_start and not message.get("more_body", False):
-                    if _mcp_upstream_reauth.get():
+                    if reauth_state.get("v"):
                         payload_b = json.dumps(
                             {
                                 "jsonrpc": "2.0",

@@ -2,6 +2,11 @@ import asyncio
 import csv
 import io
 import json
+import logging
+import math
+import shutil
+import tempfile
+import threading
 import time
 import secrets
 import urllib.parse
@@ -19,8 +24,8 @@ from pydantic import BaseModel, Field
 
 
 from . import updater
-from .crypto import VIEW_TICKET_TTL_SECONDS
-from .database import set_audit_context, audit_channel_cn, audit_action_cn, audit_risk_cn, audit_report_name
+from .crypto import VIEW_TICKET_TTL_SECONDS, hash_token
+from .database import SettingsVersionConflictError, set_audit_context, audit_channel_cn, audit_action_cn, audit_risk_cn, audit_report_name
 from .fr_client import (
     FRAuthError,
     _stamp_worksheet_xml,
@@ -50,7 +55,93 @@ from .pipeline import (
 
 
 STATIC_DIR = Path(__file__).resolve().parent.parent / "static"
+PROXY_MAX_RESPONSE_BYTES = 512 * 1024 * 1024
 _proxy_client: Optional[httpx.AsyncClient] = None
+_logger = logging.getLogger(__name__)
+_client_event_lock = threading.Lock()
+_client_event_hits: Dict[str, List[float]] = {}
+_client_event_tamper_hits: Dict[str, List[float]] = {}
+
+
+def _strip_sensitive_query_params(query: str, raw_token: str = "") -> str:
+    if not query:
+        return ""
+    gw_tok = (raw_token or "").strip()
+    pairs = urllib.parse.parse_qsl(query, keep_blank_values=True)
+    kept = [
+        (k, v)
+        for k, v in pairs
+        if not (k.lower() == "token" and (v.startswith("frmcp_") or (gw_tok and v == gw_tok)))
+    ]
+    return urllib.parse.urlencode(kept)
+
+
+def _norm_authority(value: str) -> str:
+    v = (value or "").strip().lower()
+    for suffix in (":80", ":443"):
+        if v.endswith(suffix):
+            return v[: -len(suffix)]
+    return v
+
+
+def _proxy_csrf_error(request: Request) -> Optional[Response]:
+    method = request.method.upper()
+    if method in ("GET", "HEAD", "OPTIONS"):
+        return None
+    expected_auths = set()
+    req_auth = _norm_authority(request.headers.get("host") or "")
+    if req_auth:
+        expected_auths.add(req_auth)
+    client_host = (request.client.host if request.client else "") or ""
+    if client_host == "::1" or client_host.startswith("127."):
+        xfh = (request.headers.get("x-forwarded-host") or "").split(",", 1)[0].strip()
+        xfh_auth = _norm_authority(xfh)
+        if xfh_auth:
+            expected_auths.add(xfh_auth)
+    origin = (request.headers.get("origin") or "").strip()
+    if origin and origin.lower() != "null":
+        scheme_ok = False
+        try:
+            parts = urllib.parse.urlsplit(origin)
+            origin_auth = _norm_authority(parts.netloc)
+            scheme_ok = parts.scheme.lower() in ("http", "https")
+        except Exception:
+            origin_auth = ""
+        if not origin_auth or not expected_auths or not scheme_ok or origin_auth not in expected_auths:
+            return Response(content="跨站请求校验失败：Origin 与网关来源不一致", status_code=403, media_type="text/plain; charset=utf-8")
+        return None
+    sec_fetch_site = (request.headers.get("sec-fetch-site") or "").strip().lower()
+    if sec_fetch_site == "cross-site":
+        return Response(content="跨站请求校验失败：Sec-Fetch-Site 为 cross-site", status_code=403, media_type="text/plain; charset=utf-8")
+    return None
+
+
+def _admin_csrf_error(request: Request) -> Optional[Response]:
+    """管理接口 CSRF 校验：与网页代理共用 Origin / Sec-Fetch-Site 判定，非浏览器客户端直接放行。"""
+    return _proxy_csrf_error(request)
+
+
+def _rest_channel(request: Request, portal_channel: str) -> str:
+    if request.headers.get("x-fr-client", "").strip().lower() == "portal":
+        return portal_channel
+    return "REST"
+
+
+async def _audit_retention_loop() -> None:
+    try:
+        await asyncio.sleep(15)
+        while True:
+            try:
+                deleted = await asyncio.to_thread(db.cleanup_old_audit_logs)
+                if deleted and deleted > 0:
+                    _logger.info("Audit retention cleanup removed %s old records", deleted)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                _logger.warning("Audit retention cleanup failed: %s", exc)
+            await asyncio.sleep(3600)
+    except asyncio.CancelledError:
+        raise
 
 
 @asynccontextmanager
@@ -64,10 +155,16 @@ async def lifespan(_app: FastAPI):
         verify=_get_shared_ssl_context(),
         trust_env=False,
     )
+    ret_task = asyncio.create_task(_audit_retention_loop())
     try:
         async with mcp_server.session_manager.run():
             yield
     finally:
+        ret_task.cancel()
+        try:
+            await ret_task
+        except asyncio.CancelledError:
+            pass
         if _proxy_client is not None:
             await _proxy_client.aclose()
             _proxy_client = None
@@ -133,9 +230,19 @@ def _require_token(
         raise HTTPException(status_code=401, detail="Token 无效或已吊销")
     if datetime.now().strftime("%Y-%m-%d %H:%M:%S") > info["expires_at"]:
         raise HTTPException(status_code=401, detail="Token 已过期，请重新登录")
+    if db.is_token_reauth_required(info.get("token_hash") or ""):
+        raise HTTPException(status_code=401, detail="登录态已失效或需重新登录，请重新登录网关")
 
     set_audit_context(prefix=info.get("token_prefix") or "")
     return info
+
+
+def _token_remaining_seconds(expires_at: Any, fallback_seconds: int = 3600) -> int:
+    try:
+        ts = datetime.strptime(str(expires_at or ""), "%Y-%m-%d %H:%M:%S").timestamp()
+        return max(60, int(ts - time.time()))
+    except Exception:
+        return max(60, int(fallback_seconds))
 
 
 def _view_login_hint_response(title: str, detail: str) -> Response:
@@ -162,7 +269,7 @@ def _resolve_view_ticket_identity(ticket: str) -> Optional[Dict[str, Any]]:
     if not t_hash:
         return None
     info = db.get_token_by_hash(t_hash)
-    if not info or info.get("revoked"):
+    if not info or info.get("revoked") or db.is_token_reauth_required(t_hash):
         return None
     if datetime.now().strftime("%Y-%m-%d %H:%M:%S") > str(info.get("expires_at") or ""):
         return None
@@ -186,7 +293,7 @@ def _require_download_ticket(
         raise HTTPException(status_code=403, detail="下载链接与所请求的查询参数不匹配")
     t_hash = str(payload.get("h") or "")
     info = db.get_token_by_hash(t_hash) if t_hash else None
-    if not info or info.get("revoked"):
+    if not info or info.get("revoked") or (t_hash and db.is_token_reauth_required(t_hash)):
         raise HTTPException(status_code=401, detail="签发该链接的登录凭证已失效，请重新申请导出链接")
     if datetime.now().strftime("%Y-%m-%d %H:%M:%S") > str(info.get("expires_at") or ""):
         raise HTTPException(status_code=401, detail="签发该链接的登录凭证已过期，请重新申请导出链接")
@@ -374,7 +481,7 @@ async def issue_token(req: TokenIssueReq, request: Request):
         )
     except FRAuthError as exc:
         record_login_failure(bf_key)
-        db.write_audit({
+        await asyncio.to_thread(db.write_audit, {
             "server_id": server["id"],
             "user_id": req.username.strip(),
             "channel": "AUTH",
@@ -387,7 +494,8 @@ async def issue_token(req: TokenIssueReq, request: Request):
         })
         raise HTTPException(status_code=401, detail=str(exc))
     except Exception as exc:
-        raise HTTPException(status_code=502, detail=f"连接 FineReport 登录失败: {exc}")
+        _logger.warning("FineReport login failed (%s): %s", type(exc).__name__, exc)
+        raise HTTPException(status_code=502, detail="连接 FineReport 登录失败，请稍后重试")
 
     clear_login_failure(bf_key)
     settings = db.get_settings()
@@ -415,7 +523,7 @@ async def issue_token(req: TokenIssueReq, request: Request):
     }
     raw_token = f"frmcp_{secrets.token_urlsafe(32)}"
     saved = db.save_token(raw_token, user, server_id=server["id"], ttl_hours=ttl_hours, fr_auth_token=fr_tok)
-    db.write_audit({
+    await asyncio.to_thread(db.write_audit, {
         "server_id": server["id"],
         "user_id": user["user_id"],
         "user_name": user["user_name"],
@@ -441,7 +549,8 @@ async def exchange_token(req: TokenExchangeReq, request: Request):
     except FRAuthError as exc:
         raise HTTPException(status_code=401, detail=str(exc))
     except Exception as exc:
-        raise HTTPException(status_code=502, detail=f"验证 FineReport Token 失败: {exc}")
+        _logger.warning("FineReport token verification failed (%s): %s", type(exc).__name__, exc)
+        raise HTTPException(status_code=502, detail="验证 FineReport Token 失败，请稍后重试")
 
     settings = db.get_settings()
     ttl_hours = int(settings.get("token_ttl_hours", 168))
@@ -466,7 +575,7 @@ async def exchange_token(req: TokenExchangeReq, request: Request):
     }
     raw_token = f"frmcp_{secrets.token_urlsafe(32)}"
     saved = db.save_token(raw_token, user, server_id=server["id"], ttl_hours=ttl_hours, fr_auth_token=fr_tok)
-    db.write_audit({
+    await asyncio.to_thread(db.write_audit, {
         "server_id": server["id"],
         "user_id": user["user_id"],
         "user_name": user["user_name"],
@@ -490,10 +599,15 @@ async def exchange_token(req: TokenExchangeReq, request: Request):
 
 @app.post("/api/token/revoke", tags=["Auth"])
 async def revoke_token(request: Request, authorization: Optional[str] = Header(None)):
+    csrf_err = _admin_csrf_error(request)
+    if csrf_err is not None:
+        return csrf_err
     raw = _extract_raw_token(request, authorization)
     revoked = db.revoke_token(raw) if raw else False
-    resp = JSONResponse({"revoked": revoked})
+    revoked_refresh = db.revoke_refresh_tokens_for_access(hash_token(raw)) if raw else 0
+    resp = JSONResponse({"revoked": revoked, "revoked_refresh": int(revoked_refresh or 0)})
     resp.delete_cookie("fr_gw_session", path="/")
+    resp.delete_cookie("fr_gw_view", path="/")
     return resp
 
 
@@ -501,7 +615,7 @@ async def revoke_token(request: Request, authorization: Optional[str] = Header(N
 async def auth_me(request: Request, authorization: Optional[str] = Header(None)):
     info = _require_token(request, authorization)
     server = db.get_server(info.get("server_id") or "")
-    return {
+    resp = JSONResponse({
         "user_id": info["user_id"],
         "user_name": info["user_name"],
         "dept_id": info.get("dept_id", ""),
@@ -512,7 +626,18 @@ async def auth_me(request: Request, authorization: Optional[str] = Header(None))
         "server_id": info.get("server_id", ""),
         "server_name": server["name"] if server else "",
         "expires_at": info["expires_at"],
-    }
+    })
+    raw_token = _extract_raw_token(request, authorization)
+    if raw_token:
+        resp.set_cookie(
+            key="fr_gw_session",
+            value=raw_token,
+            httponly=True,
+            samesite="lax",
+            max_age=_token_remaining_seconds(info.get("expires_at")),
+            path="/",
+        )
+    return resp
 
 
 @app.get("/api/my/audit/logs", tags=["Auth"])
@@ -570,6 +695,29 @@ async def record_client_event(
         return {"recorded": False, "reason": "disabled"}
 
     evt = (req.event_type or "").strip().lower()
+    uid = str(info.get("user_id") or "")
+    now_ts = time.time()
+    cutoff = now_ts - 60.0
+    with _client_event_lock:
+        recent = [t for t in _client_event_hits.get(uid, []) if t > cutoff]
+        if len(recent) >= 60:
+            _client_event_hits[uid] = recent
+            raise HTTPException(status_code=429, detail="客户端事件上报过于频繁，请稍后再试")
+        if evt == "watermark_tamper":
+            tamper_recent = [t for t in _client_event_tamper_hits.get(uid, []) if t > cutoff]
+            if len(tamper_recent) >= 10:
+                _client_event_tamper_hits[uid] = tamper_recent
+                raise HTTPException(status_code=429, detail="水印异常上报过于频繁，请稍后再试")
+            tamper_recent.append(now_ts)
+            _client_event_tamper_hits[uid] = tamper_recent
+        recent.append(now_ts)
+        _client_event_hits[uid] = recent
+        if len(_client_event_hits) > 10000:
+            stale_uids = [k for k, ts_list in _client_event_hits.items() if not ts_list or ts_list[-1] <= cutoff]
+            for k in stale_uids[:5000]:
+                _client_event_hits.pop(k, None)
+                _client_event_tamper_hits.pop(k, None)
+
     raw_meta = req.meta if isinstance(req.meta, dict) else {}
     forbidden_keys = {"text", "content", "clipboard", "raw"}
     safe_meta: Dict[str, Any] = {}
@@ -578,6 +726,8 @@ async def record_client_event(
             break
         key = str(k).strip()
         if not key or key.lower() in forbidden_keys:
+            continue
+        if isinstance(v, float) and not math.isfinite(v):
             continue
         if isinstance(v, (int, float, bool)) or v is None:
             safe_meta[key] = v
@@ -611,8 +761,9 @@ async def record_client_event(
     elif evt == "dwell":
         action, risk_level = "report_dwell", "NORMAL"
         try:
-            duration_sec = max(0, int(safe_meta.get("duration_sec", 0)))
-        except (TypeError, ValueError):
+            raw_duration = float(safe_meta.get("duration_sec", 0))
+            duration_sec = max(0, min(3600, int(raw_duration))) if math.isfinite(raw_duration) else 0
+        except (TypeError, ValueError, OverflowError):
             duration_sec = 0
         latency_ms = duration_sec * 1000
         detail = f"报表页面停留 {duration_sec} 秒{report_suffix}"
@@ -620,7 +771,7 @@ async def record_client_event(
         raise HTTPException(status_code=400, detail=f"Unsupported client event_type: {evt}")
 
     try:
-        db.write_audit({
+        await asyncio.to_thread(db.write_audit, {
             "server_id": info.get("server_id", ""),
             "user_id": info["user_id"],
             "user_name": info.get("user_name", ""),
@@ -658,7 +809,7 @@ async def list_reports_rest(
         token_info=info,
         keyword=keyword,
         report_type=report_type,
-        channel="REST",
+        channel=_rest_channel(request, "WEB_VIEW"),
         client_ip=client_ip,
         user_agent=user_agent,
         force_refresh=force_refresh,
@@ -678,7 +829,7 @@ async def inspect_params_rest(
     return await inspect_report_params_secure(
         token_info=info,
         entry_id=entry_id,
-        channel="REST",
+        channel=_rest_channel(request, "WEB_VIEW"),
         client_ip=client_ip,
         user_agent=user_agent,
     )
@@ -744,7 +895,7 @@ async def query_report_rest(
         token_info=info,
         entry_id=req.entry_id,
         raw_params=req.params,
-        channel="REST",
+        channel=_rest_channel(request, "WEB_QUERY"),
         client_ip=client_ip,
         user_agent=user_agent,
     )
@@ -854,7 +1005,7 @@ async def view_report_portal(
         if not payload or str(payload.get("k") or "") != "view" or str(payload.get("e") or "") != str(entry_id):
             return _view_login_hint_response(
                 "原生报表查看链接无效或已过期",
-                "查看链接无效或已过期（有效期 2 小时）。请重新登录 MCP 网关后，让 AI 助手重新查询并生成最新的查看链接。",
+                f"查看链接无效或已过期（有效期 {max(30, int(db.get_settings().get('view_ticket_ttl_minutes', 120) or 120))} 分钟）。请重新登录 MCP 网关后，让 AI 助手重新查询并生成最新的查看链接。",
             )
         info = _resolve_view_ticket_identity(vt_s)
         if not info:
@@ -876,7 +1027,7 @@ async def view_report_portal(
     )
     report = next((r for r in reports if r.get("entry_id") == entry_id), None)
     if not report:
-        db.write_audit({
+        await asyncio.to_thread(db.write_audit, {
             "server_id": info.get("server_id", ""),
             "user_id": info["user_id"],
             "user_name": info.get("user_name", ""),
@@ -890,7 +1041,7 @@ async def view_report_portal(
         })
         raise HTTPException(status_code=403, detail="无权访问该报表")
 
-    db.write_audit({
+    await asyncio.to_thread(db.write_audit, {
         "server_id": info.get("server_id", ""),
         "user_id": info["user_id"],
         "user_name": info.get("user_name", ""),
@@ -925,7 +1076,7 @@ async def view_report_portal(
             value=raw_cookie_tok,
             httponly=True,
             samesite="lax",
-            max_age=86400,
+            max_age=_token_remaining_seconds(info.get("expires_at")),
             path="/",
         )
     if vt_used:
@@ -934,7 +1085,7 @@ async def view_report_portal(
             value=vt_used,
             httponly=True,
             samesite="lax",
-            max_age=VIEW_TICKET_TTL_SECONDS,
+            max_age=max(1800, int(db.get_settings().get("view_ticket_ttl_minutes", 120) or 120) * 60),
             path="/",
         )
     return resp
@@ -946,19 +1097,63 @@ async def view_report_portal(
     include_in_schema=False,
 )
 async def proxy_finereport_webroot(full_path: str, request: Request):
-    raw_tok = _extract_raw_token(request, request.headers.get("authorization"), request.query_params.get("token"))
+    def _valid_gw_token(raw_cand: Optional[str]) -> Optional[Dict[str, Any]]:
+        rc = (raw_cand or "").strip()
+        if not rc:
+            return None
+        cand = db.get_token(rc)
+        if not cand or cand.get("revoked"):
+            return None
+        if datetime.now().strftime("%Y-%m-%d %H:%M:%S") > str(cand.get("expires_at") or ""):
+            return None
+        t_hash = str(cand.get("token_hash") or hash_token(rc))
+        if db.is_token_reauth_required(t_hash):
+            return None
+        return cand
+
+    auth_hdr = request.headers.get("authorization") or ""
+    header_tok = auth_hdr.split(" ", 1)[1].strip() if auth_hdr.lower().startswith("bearer ") else None
+    cookie_tok = request.cookies.get("fr_gw_session")
+    query_tok = request.query_params.get("token")
+
     info = None
-    if raw_tok:
-        cand = db.get_token(raw_tok)
-        if cand and not cand["revoked"] and datetime.now().strftime("%Y-%m-%d %H:%M:%S") <= str(cand.get("expires_at") or ""):
-            info = cand
-            set_audit_context(prefix=cand.get("token_prefix") or "")
+    used_gw_token = ""
+    for cand_raw in (header_tok, cookie_tok, query_tok):
+        cand_info = _valid_gw_token(cand_raw)
+        if cand_info is not None:
+            info = cand_info
+            used_gw_token = (cand_raw or "").strip()
+            set_audit_context(prefix=cand_info.get("token_prefix") or "")
+            break
+
     via_view_ticket = False
     if info is None:
         info = _resolve_view_ticket_identity(request.cookies.get("fr_gw_view") or "")
         via_view_ticket = info is not None
     if info is None:
         return Response(content="请先登录网关（MCP），或重新向 AI 助手获取原生报表查看链接", status_code=401, media_type="text/plain; charset=utf-8")
+
+    csrf_err = _proxy_csrf_error(request)
+    if csrf_err is not None:
+        return csrf_err
+
+    body = await request.body()
+    if via_view_ticket:
+        merged_pairs: List[tuple] = list(request.query_params.multi_items())
+        ct_req = (request.headers.get("content-type") or "").lower()
+        if "application/x-www-form-urlencoded" in ct_req and body:
+            try:
+                merged_pairs.extend(urllib.parse.parse_qsl(body.decode("utf-8", errors="ignore"), keep_blank_values=True))
+            except Exception:
+                pass
+        op_vals = [str(v or "").strip().lower() for k, v in merged_pairs if str(k).lower() == "op"]
+        cmd_vals = [str(v or "").strip().lower() for k, v in merged_pairs if str(k).lower() == "cmd"]
+        is_write_op = (
+            any(op in ("fr_write", "write_submit") for op in op_vals)
+            or any(cmd in ("submit_w_report", "write_submit", "submit") for cmd in cmd_vals)
+        )
+        if is_write_op:
+            return Response(content="查看链接会话仅允许只读浏览与导出，已拒绝写操作", status_code=403, media_type="text/plain; charset=utf-8")
 
     server = db.get_server(info.get("server_id") or "") or db.get_default_server()
     if not server or not server.get("enabled", True):
@@ -976,8 +1171,9 @@ async def proxy_finereport_webroot(full_path: str, request: Request):
     fr_origin = f"{u.scheme}://{u.netloc}"
 
     target_url = f"{fr_origin}/webroot/{full_path}"
-    if request.url.query:
-        target_url = f"{target_url}?{request.url.query}"
+    clean_qs = _strip_sensitive_query_params(request.url.query, used_gw_token)
+    if clean_qs:
+        target_url = f"{target_url}?{clean_qs}"
 
     fwd_headers: Dict[str, str] = {
         "Authorization": f"Bearer {fr_auth_token}",
@@ -990,10 +1186,15 @@ async def proxy_finereport_webroot(full_path: str, request: Request):
 
     referer = request.headers.get("referer")
     if referer:
-        ref_parts = urllib.parse.urlsplit(referer)
-        fwd_headers["Referer"] = urllib.parse.urlunsplit(
-            (u.scheme, u.netloc, ref_parts.path, ref_parts.query, ref_parts.fragment)
-        )
+        try:
+            ref_parts = urllib.parse.urlsplit(referer)
+            ref_qs = _strip_sensitive_query_params(ref_parts.query, used_gw_token)
+            if (ref_parts.scheme in ("http", "https") and ref_parts.netloc) or (not ref_parts.scheme and not ref_parts.netloc and ref_parts.path.startswith("/")):
+                fwd_headers["Referer"] = urllib.parse.urlunsplit(
+                    (u.scheme, u.netloc, ref_parts.path, ref_qs, "")
+                )
+        except Exception:
+            pass
     if request.headers.get("origin"):
         fwd_headers["Origin"] = fr_origin
 
@@ -1027,24 +1228,52 @@ async def proxy_finereport_webroot(full_path: str, request: Request):
                 headers={"Retry-After": str(rem)},
             )
 
-    body = await request.body()
     t0 = datetime.now()
-    if _proxy_client is not None:
-        upstream = await _proxy_client.request(
-            method=request.method,
-            url=target_url,
-            headers=fwd_headers,
-            content=body if body else None,
-        )
-    else:
-        from .fr_client import _get_shared_ssl_context
-        async with httpx.AsyncClient(timeout=60.0, follow_redirects=False, trust_env=False, verify=_get_shared_ssl_context()) as tmp_client:
-            upstream = await tmp_client.request(
+
+    async def _send_upstream(hdrs: Dict[str, str]) -> httpx.Response:
+        if _proxy_client is not None:
+            return await _proxy_client.request(
                 method=request.method,
                 url=target_url,
-                headers=fwd_headers,
+                headers=hdrs,
                 content=body if body else None,
             )
+        from .fr_client import _get_shared_ssl_context
+        async with httpx.AsyncClient(timeout=60.0, follow_redirects=False, trust_env=False, verify=_get_shared_ssl_context()) as tmp_client:
+            return await tmp_client.request(
+                method=request.method,
+                url=target_url,
+                headers=hdrs,
+                content=body if body else None,
+            )
+
+    upstream = await _send_upstream(fwd_headers)
+
+    loc_low = (upstream.headers.get("location") or "").lower()
+    is_login_redirect = (
+        upstream.status_code in (301, 302, 303, 307, 308)
+        and ("/decision/login" in loc_low or loc_low.rstrip("/").endswith("/login"))
+        and "/decision/login" not in full_path.lower()
+    )
+    if is_login_redirect and not via_view_ticket:
+        try:
+            from .pipeline import _renew_user_fr_session
+            new_fr = await _renew_user_fr_session(info, server)
+            if new_fr and new_fr != fr_auth_token:
+                fr_auth_token = new_fr
+                fwd_headers["Authorization"] = f"Bearer {new_fr}"
+                retry_cookies = [p for p in cookie_parts if not p.startswith("fine_auth_token=")]
+                retry_cookies.append(f"fine_auth_token={new_fr}")
+                fwd_headers["Cookie"] = "; ".join(retry_cookies)
+                upstream = await _send_upstream(fwd_headers)
+        except HTTPException:
+            return Response(
+                content="<html><body style='font-family:sans-serif;padding:32px;color:#152544'><h3>帆软上游会话已失效</h3><p>自动续期未通过（可能是帆软密码已修改），请点击右上角「退出」后重新登录网关。</p></body></html>",
+                status_code=401,
+                media_type="text/html; charset=utf-8",
+            )
+        except Exception:
+            pass
 
     qp = request.query_params
     op_val = (qp.get("op") or "").strip().lower()
@@ -1070,7 +1299,7 @@ async def proxy_finereport_webroot(full_path: str, request: Request):
         latency_ms = int((datetime.now() - t0).total_seconds() * 1000)
         target_hint = qp.get("viewlet") or qp.get("sessionID") or full_path
         try:
-            db.write_audit({
+            await asyncio.to_thread(db.write_audit, {
                 "server_id": server["id"],
                 "user_id": info["user_id"],
                 "user_name": info.get("user_name", ""),
@@ -1140,7 +1369,7 @@ async def proxy_finereport_webroot(full_path: str, request: Request):
                     latency_ms = int((datetime.now() - t0).total_seconds() * 1000)
                     target_hint = qp.get("viewlet") or qp.get("sessionID") or full_path
                     try:
-                        db.write_audit({
+                        await asyncio.to_thread(db.write_audit, {
                             "server_id": server["id"],
                             "user_id": info["user_id"],
                             "user_name": info.get("user_name", ""),
@@ -1158,6 +1387,13 @@ async def proxy_finereport_webroot(full_path: str, request: Request):
                         })
                     except RuntimeError:
                         pass
+
+    if len(upstream.content or b"") > PROXY_MAX_RESPONSE_BYTES:
+        return Response(
+            content=f"上游响应体超过代理大小上限（{PROXY_MAX_RESPONSE_BYTES} 字节），请改用导出接口下载",
+            status_code=502,
+            media_type="text/plain; charset=utf-8",
+        )
 
     upstream_body = upstream.content
     if toolbar_audit is not None and toolbar_audit[1] == "fr_toolbar_export" and upstream.status_code == 200:
@@ -1247,12 +1483,15 @@ async def admin_upsert_server(
     request: Request,
     authorization: Optional[str] = Header(None),
 ):
+    csrf_err = _admin_csrf_error(request)
+    if csrf_err is not None:
+        return csrf_err
     admin = _require_admin(request, authorization)
     try:
         saved = db.upsert_server(req.model_dump())
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
-    db.write_audit({
+    await asyncio.to_thread(db.write_audit, {
         "server_id": saved["id"],
         "user_id": admin["user_id"],
         "user_name": admin.get("user_name", ""),
@@ -1273,6 +1512,9 @@ async def admin_delete_server(
     request: Request,
     authorization: Optional[str] = Header(None),
 ):
+    csrf_err = _admin_csrf_error(request)
+    if csrf_err is not None:
+        return csrf_err
     admin = _require_admin(request, authorization)
     try:
         deleted = db.delete_server(server_id)
@@ -1280,7 +1522,7 @@ async def admin_delete_server(
         raise HTTPException(status_code=400, detail=str(exc))
     if not deleted:
         raise HTTPException(status_code=404, detail=f"未找到服务: {server_id}")
-    db.write_audit({
+    await asyncio.to_thread(db.write_audit, {
         "server_id": server_id,
         "user_id": admin["user_id"],
         "user_name": admin.get("user_name", ""),
@@ -1308,7 +1550,71 @@ async def admin_test_server(
 @app.get("/api/settings", tags=["Admin"])
 async def get_settings(request: Request, authorization: Optional[str] = Header(None)):
     _require_admin(request, authorization)
-    return db.get_settings()
+    d = dict(await asyncio.to_thread(db.get_settings))
+    d["settings_version"] = await asyncio.to_thread(db.get_settings_version)
+    return d
+
+
+def _role_name_map(raw: Any) -> Dict[str, str]:
+    result: Dict[str, str] = {}
+    for item in raw or []:
+        name = str(item or "").strip()
+        if name:
+            result.setdefault(name.lower(), name)
+    return result
+
+
+def _settings_patch_summary(patch: Dict[str, Any]) -> Dict[str, Any]:
+    sensitive_markers = ("password", "passwd", "token", "secret", "credential", "api_key", "private_key", "sign_key")
+    summary: Dict[str, Any] = {}
+    for k, v in list(patch.items())[:80]:
+        key = str(k)[:80]
+        kl = key.lower()
+        if any(marker in kl for marker in sensitive_markers):
+            summary[key] = "已变更（敏感值不记录）"
+        elif isinstance(v, bool) or v is None or isinstance(v, int):
+            summary[key] = v
+        elif isinstance(v, float):
+            summary[key] = v if math.isfinite(v) else str(v)
+        elif isinstance(v, str):
+            summary[key] = v[:200]
+        elif isinstance(v, (list, dict)):
+            summary[key] = f"{type(v).__name__}(len={len(v)})"
+        else:
+            summary[key] = str(v)[:200]
+    return summary
+
+
+def _revoke_role_tokens_for_settings_change(before: Dict[str, Any], after: Dict[str, Any]) -> None:
+    old_admins = _role_name_map(before.get("admin_users"))
+    new_admins = _role_name_map(after.get("admin_users"))
+    old_auditors = _role_name_map(before.get("auditor_users"))
+    new_auditors = _role_name_map(after.get("auditor_users"))
+    to_revoke: Dict[str, str] = {}
+
+    for lower_name, original in old_admins.items():
+        if lower_name not in new_admins:
+            to_revoke[lower_name] = original
+
+    if before.get("sync_fr_admin") and not after.get("sync_fr_admin"):
+        with db._conn() as conn:
+            rows = conn.execute(
+                "SELECT DISTINCT user_id FROM mcp_tokens WHERE revoked = 0 AND is_admin = 1"
+            ).fetchall()
+        for row in rows:
+            uid = str(row["user_id"] or "").strip()
+            if uid and uid.lower() not in new_admins:
+                to_revoke.setdefault(uid.lower(), uid)
+
+    for lower_name, original in old_auditors.items():
+        if lower_name not in new_auditors and lower_name not in new_admins:
+            to_revoke.setdefault(lower_name, original)
+
+    for uid in to_revoke.values():
+        try:
+            db.revoke_user_tokens(uid)
+        except Exception as exc:
+            _logger.warning("Failed to revoke tokens for user %s: %s", uid, exc)
 
 
 @app.post("/api/settings", tags=["Admin"])
@@ -1317,11 +1623,32 @@ async def update_settings(
     request: Request,
     authorization: Optional[str] = Header(None),
 ):
+    csrf_err = _admin_csrf_error(request)
+    if csrf_err is not None:
+        return csrf_err
     admin = _require_admin(request, authorization)
+    clean_patch = dict(patch)
+    body_version: Any = clean_patch.pop("_settings_version", None)
+    body_version2 = clean_patch.pop("settings_version", None)
+    if body_version is None or body_version == "":
+        body_version = body_version2
+    raw_version: Any = request.headers.get("x-settings-version")
+    if raw_version is None or str(raw_version).strip() == "":
+        raw_version = body_version
+    expected_version: Optional[int] = None
+    if raw_version is not None and str(raw_version).strip() != "":
+        try:
+            expected_version = int(raw_version)
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail="版本号格式不正确") from exc
+    before = await asyncio.to_thread(db.get_settings)
     try:
-        updated = await asyncio.to_thread(db.update_settings, patch)
+        updated = await asyncio.to_thread(db.update_settings, clean_patch, expected_version=expected_version)
+    except SettingsVersionConflictError as exc:
+        raise HTTPException(status_code=409, detail="配置已被其他管理员修改，请刷新最新配置后合并重试（当前页面的未保存修改已为你保留）") from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    await asyncio.to_thread(_revoke_role_tokens_for_settings_change, before, updated)
     audit_warning = ""
     try:
         await asyncio.to_thread(db.write_audit, {
@@ -1330,18 +1657,21 @@ async def update_settings(
             "channel": "ADMIN",
             "action": "update_settings",
             "target": "system_settings",
-            "raw_params": {"keys": list(patch.keys())},
+            "raw_params": {"keys": list(clean_patch.keys()), "changes": _settings_patch_summary(clean_patch)},
             "client_ip": request.client.host if request.client else "127.0.0.1",
             "user_agent": request.headers.get("user-agent", ""),
             "risk_level": "NORMAL",
-            "detail": f"更新系统配置项: {', '.join(patch.keys())}",
+            "detail": f"更新系统配置项: {', '.join(clean_patch.keys())}",
         })
-    except RuntimeError as exc:
-        audit_warning = f"配置已保存，但审计写入失败：{exc}"
+    except Exception as exc:
+        _logger.warning("Failed to write update_settings audit: %s", exc)
+        audit_warning = "配置已保存，但审计记录写入失败"
     if audit_warning:
         updated = dict(updated)
         updated["_warning"] = audit_warning
-    return updated
+    resp_data = dict(updated)
+    resp_data["settings_version"] = await asyncio.to_thread(db.get_settings_version)
+    return resp_data
 
 
 @app.post("/api/admin/mask/preview", tags=["Admin"])
@@ -1412,6 +1742,7 @@ async def audit_logs(
     hide_noise: bool = False,
     category: str = "",
     limit: int = 200,
+    offset: int = 0,
     authorization: Optional[str] = Header(None),
 ):
     _require_audit_access(request, authorization)
@@ -1423,6 +1754,7 @@ async def audit_logs(
         server_id=server_id,
         keyword=keyword,
         limit=min(max(1, limit), 1000),
+        offset=max(0, offset),
         token_prefix_filter=token_prefix,
         user=user,
         report=report,
@@ -1436,8 +1768,8 @@ async def audit_logs(
     )
 
 
-@app.get("/api/audit/export", tags=["Admin"])
-async def export_audit_logs_csv(
+@app.get("/api/audit/page", tags=["Admin"])
+async def audit_page(
     request: Request,
     channel: str = "",
     risk_level: str = "",
@@ -1454,11 +1786,51 @@ async def export_audit_logs_csv(
     mcp_only: bool = False,
     hide_noise: bool = False,
     category: str = "",
-    limit: int = 2000,
-    token: Optional[str] = None,
+    limit: int = 50,
+    offset: int = 0,
     authorization: Optional[str] = Header(None),
 ):
-    _require_audit_access(request, authorization, query_token=token)
+    _require_audit_access(request, authorization)
+    return await asyncio.to_thread(
+        db.query_audit_page,
+        channel=channel,
+        risk_level=risk_level,
+        action=action,
+        server_id=server_id,
+        keyword=keyword,
+        token_prefix_filter=token_prefix,
+        user=user,
+        report=report,
+        result_status=result_status,
+        time_from=time_from,
+        time_to=time_to,
+        min_latency_ms=min_latency_ms,
+        mcp_only=mcp_only,
+        hide_noise=hide_noise,
+        category=category,
+        limit=min(max(1, limit), 200),
+        offset=max(0, offset),
+    )
+
+
+def _build_audit_export_csv(
+    channel: str = "",
+    risk_level: str = "",
+    action: str = "",
+    server_id: str = "",
+    keyword: str = "",
+    token_prefix: str = "",
+    user: str = "",
+    report: str = "",
+    result_status: str = "",
+    time_from: str = "",
+    time_to: str = "",
+    min_latency_ms: int = 0,
+    mcp_only: bool = False,
+    hide_noise: bool = False,
+    category: str = "",
+    limit: int = 2000,
+) -> tuple[bytes, int]:
     rows = db.query_audit_logs(
         channel=channel,
         risk_level=risk_level,
@@ -1485,8 +1857,18 @@ async def export_audit_logs_csv(
     ]
     writer = csv.DictWriter(buf, fieldnames=headers)
     writer.writeheader()
+    def _csv_safe(v: Any) -> Any:
+        if not isinstance(v, str) or not v:
+            return v
+        s = v.lstrip()
+        if s.startswith(("=", "+", "@")) or (s.startswith("-") and not s[1:].replace(".", "", 1).isdigit()):
+            return "'" + v
+        return v
+
     for idx, r in enumerate(rows, 1):
         writer.writerow({
+            k: _csv_safe(val)
+            for k, val in {
             "序号": idx,
             "时间": r.get("event_time") or "",
             "用户账号": r.get("user_id") or "",
@@ -1503,8 +1885,67 @@ async def export_audit_logs_csv(
             "结果详情": r.get("detail") or "",
             "来源IP": r.get("client_ip") or "",
             "连接标识": r.get("token_prefix") or "",
+            }.items()
         })
     content = ("\ufeff" + buf.getvalue()).encode("utf-8")
+    return content, len(rows)
+
+
+@app.get("/api/audit/export", tags=["Admin"])
+async def export_audit_logs_csv(
+    request: Request,
+    channel: str = "",
+    risk_level: str = "",
+    action: str = "",
+    server_id: str = "",
+    keyword: str = "",
+    token_prefix: str = "",
+    user: str = "",
+    report: str = "",
+    result_status: str = "",
+    time_from: str = "",
+    time_to: str = "",
+    min_latency_ms: int = 0,
+    mcp_only: bool = False,
+    hide_noise: bool = False,
+    category: str = "",
+    limit: int = 2000,
+    authorization: Optional[str] = Header(None),
+):
+    admin = _require_audit_access(request, authorization)
+    content, row_count = await asyncio.to_thread(
+        _build_audit_export_csv,
+        channel=channel,
+        risk_level=risk_level,
+        action=action,
+        server_id=server_id,
+        keyword=keyword,
+        token_prefix=token_prefix,
+        user=user,
+        report=report,
+        result_status=result_status,
+        time_from=time_from,
+        time_to=time_to,
+        min_latency_ms=min_latency_ms,
+        mcp_only=mcp_only,
+        hide_noise=hide_noise,
+        category=category,
+        limit=limit,
+    )
+    try:
+        await asyncio.to_thread(db.write_audit, {
+            "user_id": admin.get("user_id", ""),
+            "user_name": admin.get("user_name", ""),
+            "channel": "ADMIN",
+            "action": "export_audit",
+            "target": "audit_logs",
+            "client_ip": request.client.host if request.client else "127.0.0.1",
+            "user_agent": request.headers.get("user-agent", ""),
+            "risk_level": "NORMAL",
+            "detail": f"导出审计日志 {row_count} 条",
+        })
+    except Exception as exc:
+        _logger.warning("Failed to write audit export self-audit: %s", exc)
     return Response(
         content=content,
         media_type="text/csv; charset=utf-8",
@@ -1539,13 +1980,14 @@ async def admin_update_save_config(body: UpdateConfigBody, request: Request, aut
 
 class UpdateCheckBody(BaseModel):
     manifest_url: Optional[str] = None
+    allow_insecure_http: bool = False
 
 
 @app.post("/api/admin/updates/check", tags=["Admin"])
 async def admin_update_check(body: UpdateCheckBody, request: Request, authorization: Optional[str] = Header(None)):
     _require_admin(request, authorization)
     try:
-        return await updater.check_for_updates(body.manifest_url)
+        return await updater.check_for_updates(body.manifest_url, allow_insecure_http=body.allow_insecure_http)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
@@ -1554,17 +1996,22 @@ class UpdateOnlineBody(BaseModel):
     version: str = ""
     download_url: str = ""
     sha256: str = ""
+    allow_downgrade: bool = False
+    allow_insecure_http: bool = False
 
 
 @app.post("/api/admin/updates/apply-online", tags=["Admin"])
 async def admin_update_apply_online(body: UpdateOnlineBody, request: Request, authorization: Optional[str] = Header(None)):
+    csrf_err = _admin_csrf_error(request)
+    if csrf_err is not None:
+        return csrf_err
     _require_admin(request, authorization)
-    if body.version and updater.is_newer_version(body.version, updater.get_current_version()) is False:
-        pass
     try:
         job_id = await asyncio.to_thread(
             updater.start_update_job,
             "online", body.version, body.download_url, body.sha256, None,
+            allow_downgrade=body.allow_downgrade,
+            allow_insecure_http=body.allow_insecure_http,
         )
         return {"job_id": job_id, "ok": True}
     except ValueError as exc:
@@ -1578,13 +2025,23 @@ async def admin_update_apply_upload(
     request: Request,
     version: str = "",
     sha256: str = "",
+    allow_downgrade: bool = False,
     authorization: Optional[str] = Header(None),
 ):
+    csrf_err = _admin_csrf_error(request)
+    if csrf_err is not None:
+        return csrf_err
     _require_admin(request, authorization)
     import uuid as _uuid
+    try:
+        updater._validate_sha256(sha256)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
     incoming_dir = updater.DATA_DIR / "update_jobs" / "incoming"
     incoming_dir.mkdir(parents=True, exist_ok=True)
+    jobs_root_dir = updater.DATA_DIR / "update_jobs"
     tmp_path = incoming_dir / f"upload_{_uuid.uuid4().hex[:12]}.bin"
+    check_work: Optional[Path] = None
     total = 0
     max_bytes = updater.MAX_PACKAGE_MB * 1024 * 1024
     try:
@@ -1599,16 +2056,17 @@ async def admin_update_apply_upload(
         if total < 64:
             raise HTTPException(status_code=400, detail="未收到有效的安装包内容或文件过小")
 
-        check_work = updater.DATA_DIR / "update_jobs" / f"precheck_{_uuid.uuid4().hex[:10]}"
+        check_work = Path(tempfile.mkdtemp(prefix="precheck_", dir=str(jobs_root_dir)))
         try:
             info = await asyncio.to_thread(updater.inspect_package, tmp_path, check_work)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
 
-        target_ver = version.strip() or str(info.get("package_version") or "")
+        target_ver = version.strip()
         job_id = await asyncio.to_thread(
             updater.start_update_job,
             "offline", target_ver, "", sha256.strip(), tmp_path,
+            allow_downgrade=allow_downgrade,
         )
         return {"job_id": job_id, "ok": True, "package_version": target_ver or info.get("package_version"), "py_count": info.get("py_count")}
     except HTTPException:
@@ -1619,3 +2077,11 @@ async def admin_update_apply_upload(
         raise HTTPException(status_code=409, detail=str(exc))
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"安装包处理失败：{type(exc).__name__}: {str(exc)[:160]}")
+    finally:
+        if check_work is not None:
+            shutil.rmtree(check_work, ignore_errors=True)
+        try:
+            if tmp_path.exists():
+                tmp_path.unlink()
+        except Exception:
+            pass

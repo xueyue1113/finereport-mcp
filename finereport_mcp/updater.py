@@ -1,4 +1,5 @@
 import hashlib
+import ipaddress
 import json
 import os
 import re
@@ -13,11 +14,17 @@ import time
 import urllib.parse
 import uuid
 import zipfile
+from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 import httpx
+
+try:
+    import fcntl as _fcntl
+except ImportError:
+    _fcntl = None
 
 APP_VERSION = "1.0"
 PKG_DIR = Path(__file__).resolve().parent
@@ -25,8 +32,12 @@ APP_ROOT = PKG_DIR.parent
 DATA_DIR = APP_ROOT / "data"
 MAX_PACKAGE_MB = 300
 MAX_MANIFEST_BYTES = 1024 * 1024
+MAX_UNPACK_TOTAL_BYTES = int(1.5 * 1024 * 1024 * 1024)
+MAX_UNPACK_MEMBERS = 20000
+MAX_REDIRECTS = 5
 
 _STATE_LOCK = threading.Lock()
+_START_LOCK = threading.Lock()
 
 
 def _now_str() -> str:
@@ -175,6 +186,122 @@ def is_newer_version(candidate: str, current: str) -> bool:
     return a > b
 
 
+def _is_loopback_host(host: str) -> bool:
+    h = (host or "").strip().lower().rstrip(".")
+    if h == "localhost" or h.startswith("127."):
+        return True
+    try:
+        return ipaddress.ip_address(h).is_loopback
+    except ValueError:
+        return False
+
+
+def _is_forbidden_host(host: str) -> Tuple[bool, str]:
+    h = (host or "").strip().lower().rstrip(".")
+    if h in ("0.0.0.0", "::", "0:0:0:0:0:0:0:0", "169.254.169.254", "metadata.google.internal", "metadata"):
+        return True, "地址指向未指定地址、云元数据地址，已拒绝"
+    try:
+        ip = ipaddress.ip_address(h)
+    except ValueError:
+        return False, ""
+    mapped = getattr(ip, "ipv4_mapped", None)
+    if mapped is not None:
+        ip = mapped
+    if ip.is_loopback:
+        return False, ""
+    if ip.is_private or ip.is_link_local or ip.is_reserved or ip.is_multicast or ip.is_unspecified:
+        return True, f"出于安全考虑，禁止访问私网/内网/保留地址：{h}"
+    return False, ""
+
+
+def _allow_http_from_settings() -> bool:
+    try:
+        from .pipeline import db
+        return bool(db.get_settings().get("update_allow_http", False))
+    except Exception:
+        return False
+
+
+def _validate_fetch_url(url: str, allow_insecure_http: bool = False, label: str = "下载地址") -> str:
+    u = str(url or "").strip()
+    try:
+        parts = urllib.parse.urlsplit(u)
+        scheme = (parts.scheme or "").lower()
+        host = (parts.hostname or "").strip().lower()
+        _ = parts.port
+    except Exception as exc:
+        raise ValueError(f"{label}格式无效") from exc
+    if scheme not in ("http", "https") or not host or not parts.netloc:
+        raise ValueError(f"{label}必须是有效的 http:// 或 https:// 链接")
+    if parts.username is not None or parts.password is not None:
+        raise ValueError(f"{label}不允许包含用户名或密码等 userinfo 信息")
+    if (
+        host.startswith("0x")
+        or re.fullmatch(r"[0-9]+", host) is not None
+        or any(seg.startswith("0x") for seg in host.split("."))
+    ):
+        raise ValueError("不支持非标准 IP 地址格式")
+    if re.fullmatch(r"[0-9.]+", host) is not None:
+        segs = host.split(".")
+        if len(segs) != 4 or any(
+            not s or (len(s) > 1 and s.startswith("0")) or int(s) > 255 for s in segs
+        ):
+            raise ValueError("不支持非标准 IP 地址格式")
+    if scheme != "https" and not _is_loopback_host(host):
+        if not (allow_insecure_http or _allow_http_from_settings()):
+            raise ValueError(
+                f"{label}默认仅允许 https://（本机回环 http://127.0.0.1 或 http://localhost 除外）；"
+                "如内网镜像确需明文 http，请开启 update_allow_http 或显式传 allow_insecure_http=True"
+            )
+    if not _is_loopback_host(host):
+        bad, msg = _is_forbidden_host(host)
+        if bad:
+            raise ValueError(f"{label}校验未通过：{msg}")
+    return u
+
+
+def _assert_host_resolves_safe(url: str, allow_loopback: bool = True) -> None:
+    try:
+        parts = urllib.parse.urlsplit(str(url or "").strip())
+        host = (parts.hostname or "").strip().lower()
+        port = parts.port or (443 if (parts.scheme or "").lower() == "https" else 80)
+    except Exception as exc:
+        raise ValueError("URL 主机解析失败：地址格式无效") from exc
+    if not host:
+        raise ValueError("URL 主机解析失败：缺少主机名")
+    try:
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except Exception as exc:
+        raise ValueError(f"主机 DNS 解析失败，已拒绝访问：{host}") from exc
+    if not infos:
+        raise ValueError(f"主机 DNS 解析无结果，已拒绝访问：{host}")
+    host_is_local_loopback = allow_loopback and _is_loopback_host(host)
+    for info in infos:
+        ip_str = str(info[4][0]).split("%", 1)[0].strip()
+        try:
+            ip_obj = ipaddress.ip_address(ip_str)
+        except ValueError as exc:
+            raise ValueError(f"主机解析返回非法 IP 地址，已拒绝访问：{ip_str}") from exc
+        mapped = getattr(ip_obj, "ipv4_mapped", None)
+        eff_ip = mapped if mapped is not None else ip_obj
+        if eff_ip.is_loopback:
+            if not host_is_local_loopback:
+                raise ValueError(f"非本机域名解析到回环地址，疑似 DNS 重绑定，已拒绝访问：{host} -> {ip_str}")
+            continue
+        bad, msg = _is_forbidden_host(ip_str)
+        if bad:
+            raise ValueError(f"{msg}（{host} -> {ip_str}）")
+
+
+def _validate_sha256(value: str, label: str = "安装包 sha256") -> str:
+    s = str(value or "").strip().lower()
+    if not s:
+        raise ValueError(f"缺少{label}（必填，64 位十六进制摘要），出于安全考虑拒绝安装或应用")
+    if not re.fullmatch(r"[0-9a-f]{64}", s):
+        raise ValueError(f"{label}格式非法：必须是 64 位十六进制字符串")
+    return s
+
+
 def is_safe_manifest_url(url: str) -> Tuple[bool, str]:
     u = str(url or "").strip()
     if not u.lower().startswith(("http://", "https://")):
@@ -186,27 +313,41 @@ def is_safe_manifest_url(url: str) -> Tuple[bool, str]:
         return False, "清单地址格式无效"
     if host in ("localhost", "0.0.0.0", "::1") or host.startswith("127.") or host == "169.254.169.254":
         return False, "出于安全考虑，更新源不能指向本机回环地址或云元数据地址"
+    bad, msg = _is_forbidden_host(host)
+    if bad:
+        return False, msg
     return True, ""
 
 
-def _http_get_json(url: str) -> Dict[str, Any]:
-    ok, err = is_safe_manifest_url(url)
-    if not ok:
-        raise ValueError(err)
-    with httpx.Client(timeout=httpx.Timeout(10.0, connect=6.0), follow_redirects=True, max_redirects=3) as client:
-        with client.stream("GET", url, headers={"User-Agent": f"finereport-mcp-updater/{APP_VERSION}"}) as resp:
-            if resp.status_code != 200:
-                raise ValueError(f"更新源返回 HTTP {resp.status_code}，请确认外网清单地址可正常访问")
-            cl = (resp.headers.get("content-length") or "").strip()
-            if cl.isdigit() and int(cl) > MAX_MANIFEST_BYTES:
-                raise ValueError("更新清单文件过大（超过 1 MB），格式可能不正确")
-            chunks = []
-            total = 0
-            for chunk in resp.iter_bytes(16384):
-                total += len(chunk)
-                if total > MAX_MANIFEST_BYTES:
-                    raise ValueError("更新清单超过 1 MB 上限")
-                chunks.append(chunk)
+def _http_get_json(url: str, allow_insecure_http: bool = False) -> Dict[str, Any]:
+    current_url = _validate_fetch_url(url, allow_insecure_http=allow_insecure_http, label="清单地址")
+    chunks = []
+    with httpx.Client(timeout=httpx.Timeout(10.0, connect=6.0), follow_redirects=False) as client:
+        for hop in range(MAX_REDIRECTS + 1):
+            _assert_host_resolves_safe(current_url)
+            with client.stream("GET", current_url, headers={"User-Agent": f"finereport-mcp-updater/{APP_VERSION}"}) as resp:
+                if resp.status_code in (301, 302, 303, 307, 308):
+                    if hop >= MAX_REDIRECTS:
+                        raise ValueError(f"清单拉取重定向次数超过上限（{MAX_REDIRECTS} 次）")
+                    loc = (resp.headers.get("location") or "").strip()
+                    if not loc:
+                        raise ValueError("清单重定向响应缺少 Location 头")
+                    next_url = urllib.parse.urljoin(current_url, loc)
+                    current_url = _validate_fetch_url(next_url, allow_insecure_http=allow_insecure_http, label="清单重定向目标地址")
+                    continue
+                if resp.status_code != 200:
+                    raise ValueError(f"更新源返回 HTTP {resp.status_code}，请确认外网清单地址可正常访问")
+                cl = (resp.headers.get("content-length") or "").strip()
+                if cl.isdigit() and int(cl) > MAX_MANIFEST_BYTES:
+                    raise ValueError("更新清单文件过大（超过 1 MB），格式可能不正确")
+                chunks = []
+                total = 0
+                for chunk in resp.iter_bytes(16384):
+                    total += len(chunk)
+                    if total > MAX_MANIFEST_BYTES:
+                        raise ValueError("更新清单超过 1 MB 上限")
+                    chunks.append(chunk)
+            break
     raw = b"".join(chunks)
     try:
         data = json.loads(raw.decode("utf-8-sig"))
@@ -217,16 +358,15 @@ def _http_get_json(url: str) -> Dict[str, Any]:
     return data
 
 
-def normalize_manifest(raw: Dict[str, Any], manifest_url: str) -> Dict[str, Any]:
+def normalize_manifest(raw: Dict[str, Any], manifest_url: str, allow_insecure_http: bool = False) -> Dict[str, Any]:
     ver = str(raw.get("version") or "").strip().lstrip("vV")
     if not ver:
         raise ValueError("清单缺少必填字段 version")
+    sha = _validate_sha256(raw.get("sha256"), "清单中的 sha256")
     dl = str(raw.get("download_url") or raw.get("url") or "").strip()
     if dl:
         dl = urllib.parse.urljoin(manifest_url, dl)
-    sha = str(raw.get("sha256") or "").strip().lower()
-    if sha and not re.fullmatch(r"[0-9a-f]{64}", sha):
-        raise ValueError("清单中的 sha256 不是合法的 64 位十六进制值")
+        _validate_fetch_url(dl, allow_insecure_http=allow_insecure_http, label="清单中的安装包下载地址")
     notes_raw = raw.get("notes", raw.get("changelog", []))
     if isinstance(notes_raw, str):
         notes = [ln.strip() for ln in notes_raw.splitlines() if ln.strip()]
@@ -244,18 +384,22 @@ def normalize_manifest(raw: Dict[str, Any], manifest_url: str) -> Dict[str, Any]
     }
 
 
-async def check_for_updates(manifest_url: Optional[str] = None) -> Dict[str, Any]:
+async def check_for_updates(manifest_url: Optional[str] = None, allow_insecure_http: bool = False) -> Dict[str, Any]:
     import asyncio
     url = str(manifest_url if manifest_url is not None else get_update_config().get("manifest_url") or "").strip()
     if not url:
         raise ValueError("请先填写并保存外网版本清单地址")
+    _validate_fetch_url(url, allow_insecure_http=allow_insecure_http, label="清单地址")
     try:
-        raw = await asyncio.to_thread(_http_get_json, url)
+        if allow_insecure_http:
+            raw = await asyncio.to_thread(_http_get_json, url, allow_insecure_http=True)
+        else:
+            raw = await asyncio.to_thread(_http_get_json, url)
     except ValueError:
         raise
     except Exception as exc:
         raise ValueError(f"连接外网更新源失败（{type(exc).__name__}: {str(exc)[:160]}）。若内网服务器无外网出口，请改用下方「离线安装包更新」") from exc
-    norm = normalize_manifest(raw, url)
+    norm = normalize_manifest(raw, url, allow_insecure_http=allow_insecure_http)
     cur = get_current_version()
     has_upd = is_newer_version(norm["version"], cur)
     return {
@@ -278,21 +422,36 @@ async def check_for_updates(manifest_url: Optional[str] = None) -> Dict[str, Any
 
 
 def _safe_extract(package_path: Path, dest_dir: Path) -> None:
+    max_total = int(MAX_UNPACK_TOTAL_BYTES)
+    max_members = int(MAX_UNPACK_MEMBERS)
     if zipfile.is_zipfile(package_path):
         with zipfile.ZipFile(package_path, "r") as zf:
-            for info in zf.infolist():
+            infos = zf.infolist()
+            if len(infos) > max_members:
+                raise ValueError(f"压缩包成员数量（{len(infos)}）超过上限（{max_members} 个），已拒绝解压")
+            total_bytes = 0
+            for info in infos:
                 name = info.filename
                 norm = name.replace("\\", "/")
                 parts = [p for p in norm.split("/") if p not in ("", ".")]
                 if norm.startswith("/") or ":" in norm or ".." in parts:
                     raise ValueError(f"压缩包含不安全路径，已拒绝解压：{name}")
-                (dest_dir / norm).parent.mkdir(parents=True, exist_ok=True)
+                if ((info.external_attr >> 16) & 0o170000) == 0o120000:
+                    raise ValueError(f"压缩包含符号链接，已拒绝解压：{name}")
+                total_bytes += max(0, int(info.file_size or 0))
+                if total_bytes > max_total:
+                    raise ValueError(f"压缩包累计解压字节数超过上限（{max_total} 字节），已拒绝解压")
+            for info in infos:
+                (dest_dir / info.filename.replace("\\", "/")).parent.mkdir(parents=True, exist_ok=True)
             zf.extractall(dest_dir)
         return
     if tarfile.is_tarfile(str(package_path)):
         with tarfile.open(package_path, "r:*") as tf:
             members = []
+            total_bytes = 0
             for m in tf.getmembers():
+                if len(members) + 1 > max_members:
+                    raise ValueError(f"压缩包成员数量超过上限（{max_members} 个），已拒绝解压")
                 name = m.name
                 norm = name.replace("\\", "/")
                 parts = [p for p in norm.split("/") if p not in ("", ".")]
@@ -300,6 +459,9 @@ def _safe_extract(package_path: Path, dest_dir: Path) -> None:
                     raise ValueError(f"压缩包含不安全路径，已拒绝解压：{name}")
                 if m.issym() or m.islnk() or not (m.isdir() or m.isfile()):
                     raise ValueError(f"压缩包含链接或特殊文件，已拒绝解压：{name}")
+                total_bytes += max(0, int(m.size or 0))
+                if total_bytes > max_total:
+                    raise ValueError(f"压缩包累计解压字节数超过上限（{max_total} 字节），已拒绝解压")
                 members.append(m)
             tf.extractall(dest_dir, members=members)
         return
@@ -367,32 +529,60 @@ def _sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
-def _download_to_file(url: str, dest: Path, expected_sha: str, log_fn) -> str:
-    if not url.lower().startswith(("http://", "https://")):
-        raise ValueError("安装包下载地址必须是 http(s) 链接")
+def _download_to_file(
+    url: str,
+    dest: Path,
+    expected_sha: str,
+    log_fn,
+    allow_insecure_http: bool = False,
+) -> str:
+    expected = _validate_sha256(expected_sha)
+    current_url = _validate_fetch_url(url, allow_insecure_http=allow_insecure_http, label="安装包下载地址")
     h = hashlib.sha256()
     total = 0
     max_bytes = MAX_PACKAGE_MB * 1024 * 1024
-    with httpx.Client(timeout=httpx.Timeout(60.0, connect=10.0), follow_redirects=True, max_redirects=5) as client:
-        with client.stream("GET", url, headers={"User-Agent": f"finereport-mcp-updater/{APP_VERSION}"}) as resp:
-            if resp.status_code != 200:
-                raise ValueError(f"下载安装包失败：HTTP {resp.status_code}")
-            with open(dest, "wb") as out:
-                for chunk in resp.iter_bytes(262144):
-                    if not chunk:
+    try:
+        with httpx.Client(timeout=httpx.Timeout(60.0, connect=10.0), follow_redirects=False) as client:
+            for hop in range(MAX_REDIRECTS + 1):
+                _assert_host_resolves_safe(current_url)
+                with client.stream("GET", current_url, headers={"User-Agent": f"finereport-mcp-updater/{APP_VERSION}"}) as resp:
+                    if resp.status_code in (301, 302, 303, 307, 308):
+                        if hop >= MAX_REDIRECTS:
+                            raise ValueError(f"安装包下载重定向次数超过上限（{MAX_REDIRECTS} 次）")
+                        loc = (resp.headers.get("location") or "").strip()
+                        if not loc:
+                            raise ValueError("安装包重定向响应缺少 Location 头")
+                        next_url = urllib.parse.urljoin(current_url, loc)
+                        current_url = _validate_fetch_url(
+                            next_url, allow_insecure_http=allow_insecure_http, label="安装包重定向目标地址"
+                        )
                         continue
-                    total += len(chunk)
-                    if total > max_bytes:
-                        raise ValueError(f"安装包超过大小上限（{MAX_PACKAGE_MB} MB），已中止下载")
-                    h.update(chunk)
-                    out.write(chunk)
-                    if total % (10 * 1024 * 1024) < 262144:
-                        log_fn(f"已下载 {total / (1024 * 1024):.1f} MB…")
-    digest = h.hexdigest()
-    log_fn(f"安装包下载完成（{total / (1024 * 1024):.2f} MB），SHA-256={digest[:16]}…")
-    if expected_sha and digest.lower() != expected_sha.lower():
-        raise ValueError("安装包 SHA-256 校验不一致，文件可能损坏或被篡改，已丢弃，线上未做任何修改")
-    return digest
+                    if resp.status_code != 200:
+                        raise ValueError(f"下载安装包失败：HTTP {resp.status_code}")
+                    with open(dest, "wb") as out:
+                        for chunk in resp.iter_bytes(262144):
+                            if not chunk:
+                                continue
+                            total += len(chunk)
+                            if total > max_bytes:
+                                raise ValueError(f"安装包超过大小上限（{MAX_PACKAGE_MB} MB），已中止下载")
+                            h.update(chunk)
+                            out.write(chunk)
+                            if total % (10 * 1024 * 1024) < 262144:
+                                log_fn(f"已下载 {total / (1024 * 1024):.1f} MB…")
+                break
+        digest = h.hexdigest()
+        log_fn(f"安装包下载完成（{total / (1024 * 1024):.2f} MB），SHA-256={digest[:16]}…")
+        if digest.lower() != expected:
+            raise ValueError("安装包 SHA-256 校验不一致，文件可能损坏或被篡改，已丢弃，线上未做任何修改")
+        return digest
+    except Exception:
+        try:
+            if dest.exists():
+                dest.unlink()
+        except Exception:
+            pass
+        raise
 
 
 def _find_master_process() -> Tuple[int, List[str], Dict[str, str], str]:
@@ -576,29 +766,39 @@ def _execute_job(job_id: str) -> None:
     from_ver = str(job.get("from_version") or get_current_version())
     mode = str(job.get("mode") or "online")
     target_ver = str(job.get("target_version") or "unknown")
-    expected_sha = str(job.get("expected_sha") or "")
+    raw_expected_sha = str(job.get("expected_sha") or "")
     download_url = str(job.get("download_url") or "")
+    allow_downgrade = bool(job.get("allow_downgrade", False))
+    allow_insecure_http = bool(job.get("allow_insecure_http", False))
     log = lambda m, **kw: _append_job_log(job_id, m, **kw)
 
     backup_dir = APP_ROOT / "backups" / f"update_{datetime.now().strftime('%Y%m%d_%H%M%S')}_{job_id[:8]}"
     old_version_content = get_current_version()
 
     try:
+        expected_sha = _validate_sha256(raw_expected_sha)
         if mode == "online":
             _set_job_fields(job_id, status="running", step="downloading", progress=5, message="正在从外网下载安装包…")
             log(f"开始下载安装包：{download_url}")
-            _download_to_file(download_url, pkg_file, expected_sha, lambda m: log(m))
+            _download_to_file(download_url, pkg_file, expected_sha, lambda m: log(m), allow_insecure_http=allow_insecure_http)
         else:
             if not pkg_file.exists() or pkg_file.stat().st_size == 0:
                 raise ValueError("上传的安装包不存在或为空")
             digest = _sha256_file(pkg_file)
-            if expected_sha and digest.lower() != expected_sha.lower():
+            if digest.lower() != expected_sha.lower():
                 raise ValueError("安装包 SHA-256 与提供值不一致，已中止更新")
             log(f"本地安装包就绪（{pkg_file.stat().st_size / (1024 * 1024):.2f} MB，SHA-256 校验通过）")
 
         _set_job_fields(job_id, status="running", step="validating", progress=20, message="正在解压并做语法预检…")
         info = inspect_package(pkg_file, job_dir / "extract")
-        target_ver_final = target_ver if target_ver and target_ver != "unknown" else (info.get("package_version") or "unknown")
+        explicit_ver = target_ver if target_ver and target_ver not in ("unknown", "待识别") else ""
+        pkg_ver_raw = str(info.get("package_version") or "").strip()
+        pkg_ver_clean = pkg_ver_raw if pkg_ver_raw and pkg_ver_raw not in ("unknown", "待识别") else ""
+        target_ver_final = explicit_ver or pkg_ver_clean or "unknown"
+        target_ver_checked = bool(job.get("target_version_checked", False))
+        if not allow_downgrade and not target_ver_checked and target_ver_final not in ("", "unknown", "待识别"):
+            if not is_newer_version(target_ver_final, from_ver):
+                raise ValueError(f"目标版本 {target_ver_final} 不高于当前版本 {from_ver}，默认拒绝相同或更旧版本更新；如确需降级请显式设置 allow_downgrade=True")
         log(f"代码包预检通过（{info['py_count']} 个 Python 文件语法检查通过），准备更新至版本 {target_ver_final}")
 
         master_pid, argv, env, cwd = _find_master_process()
@@ -675,6 +875,33 @@ def _execute_job(job_id: str) -> None:
         _set_job_fields(job_id, status="failed", step="failed", progress=100, message=f"更新失败：{err_msg}", finished_at=_now_str())
         _append_history({"time": _now_str(), "from_version": from_ver, "to_version": target_ver, "mode": "在线更新" if mode == "online" else "离线包更新", "result": "失败", "detail": err_msg[:160]})
         log(f"更新失败结束：{err_msg}")
+    finally:
+        try:
+            if pkg_file.exists():
+                pkg_file.unlink()
+        except Exception:
+            pass
+        shutil.rmtree(job_dir / "extract", ignore_errors=True)
+
+
+@contextmanager
+def _start_job_guard():
+    jobs_root = _jobs_root()
+    jobs_root.mkdir(parents=True, exist_ok=True)
+    lock_path = jobs_root / ".start.lock"
+    if _fcntl is None:
+        with _START_LOCK:
+            yield
+        return
+    with open(lock_path, "a+b") as lock_f:
+        _fcntl.flock(lock_f.fileno(), _fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            try:
+                _fcntl.flock(lock_f.fileno(), _fcntl.LOCK_UN)
+            except Exception:
+                pass
 
 
 def start_update_job(
@@ -683,59 +910,119 @@ def start_update_job(
     download_url: str = "",
     expected_sha: str = "",
     uploaded_tmp_file: Optional[Path] = None,
+    allow_downgrade: bool = False,
+    allow_insecure_http: bool = False,
 ) -> str:
-    st = get_state()
-    cur_job = st.get("job") or {}
-    if cur_job.get("status") in ("running", "queued", "rolling_back") and (time.time() - float(cur_job.get("updated_ts") or 0)) < 600:
-        raise RuntimeError(f"已有更新任务正在执行（当前阶段：{cur_job.get('step') or cur_job.get('status')}），请等待完成后再操作")
-
-    job_id = uuid.uuid4().hex[:12]
-    job_dir = _jobs_root() / job_id
-    job_dir.mkdir(parents=True, exist_ok=True)
+    expected_sha = _validate_sha256(expected_sha)
+    from_v = get_current_version()
+    tv_clean = str(target_version or "").strip()
+    target_version_checked = bool(tv_clean and tv_clean not in ("unknown", "待识别"))
+    if target_version_checked and not allow_downgrade:
+        if not is_newer_version(tv_clean, from_v):
+            raise ValueError(f"目标版本 {tv_clean} 不高于当前版本 {from_v}，默认仅允许安装更新版本；如确需降级/重装请显式设置 allow_downgrade=True")
 
     if mode == "online":
-        if not download_url or not download_url.lower().startswith(("http://", "https://")):
-            raise ValueError("在线更新缺少有效的 download_url 安装包下载地址")
+        download_url = _validate_fetch_url(download_url, allow_insecure_http=allow_insecure_http, label="在线更新下载地址")
     else:
         if uploaded_tmp_file is None or not uploaded_tmp_file.exists():
             raise ValueError("未收到有效的上传安装包文件")
-        shutil.move(str(uploaded_tmp_file), str(job_dir / "package.bin"))
 
-    from_v = get_current_version()
-    job = {
-        "id": job_id,
-        "status": "queued",
-        "step": "queued",
-        "progress": 0,
-        "message": "任务已创建，准备开始更新…",
-        "logs": [f"[{datetime.now().strftime('%H:%M:%S')}] 更新任务创建（方式：{'在线更新' if mode == 'online' else '离线包更新'}）"],
-        "mode": mode,
-        "from_version": from_v,
-        "target_version": target_version or "待识别",
-        "download_url": download_url,
-        "expected_sha": expected_sha,
-        "created_at": _now_str(),
-        "updated_at": _now_str(),
-        "updated_ts": time.time(),
-    }
+    with _start_job_guard():
+        st = get_state()
+        cur_job = st.get("job") or {}
+        if cur_job.get("status") in ("running", "queued", "rolling_back") and (time.time() - float(cur_job.get("updated_ts") or 0)) < 600:
+            raise RuntimeError(f"已有更新任务正在执行（当前阶段：{cur_job.get('step') or cur_job.get('status')}），请等待完成后再操作")
 
-    def _fn(stt):
-        stt["job"] = job
-        return None
-    _mutate_state(_fn)
+        job_id = uuid.uuid4().hex[:12]
+        job_dir = _jobs_root() / job_id
+        job_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            if mode != "online":
+                shutil.move(str(uploaded_tmp_file), str(job_dir / "package.bin"))
+
+            job = {
+                "id": job_id,
+                "status": "queued",
+                "step": "queued",
+                "progress": 0,
+                "message": "任务已创建，准备开始更新…",
+                "logs": [f"[{datetime.now().strftime('%H:%M:%S')}] 更新任务创建（方式：{'在线更新' if mode == 'online' else '离线包更新'}）"],
+                "mode": mode,
+                "from_version": from_v,
+                "target_version": tv_clean or "待识别",
+                "target_version_checked": target_version_checked,
+                "download_url": download_url,
+                "expected_sha": expected_sha,
+                "allow_downgrade": bool(allow_downgrade),
+                "allow_insecure_http": bool(allow_insecure_http),
+                "created_at": _now_str(),
+                "updated_at": _now_str(),
+                "updated_ts": time.time(),
+            }
+
+            def _fn(stt):
+                stt["job"] = job
+                return None
+            _mutate_state(_fn)
+        except BaseException:
+            shutil.rmtree(job_dir, ignore_errors=True)
+            raise
 
     logs_dir = APP_ROOT / "logs"
     logs_dir.mkdir(parents=True, exist_ok=True)
     log_path = logs_dir / f"update_{job_id}.log"
-    lf = open(log_path, "ab", buffering=0)
-    env = dict(os.environ)
-    env["PYTHONPATH"] = str(APP_ROOT)
-    proc = subprocess.Popen(
-        [sys.executable, "-B", "-m", "finereport_mcp.updater", "--run-job", job_id],
-        cwd=str(APP_ROOT), env=env, stdout=lf, stderr=subprocess.STDOUT, start_new_session=True, close_fds=True,
-    )
-    lf.close()
-    log(f"更新子进程已启动（PID={proc.pid}），即将开始更新。浏览器与服务短暂断连属正常现象，进度会自动恢复刷新。", pid=proc.pid)
+    lf = None
+    try:
+        lf = open(log_path, "ab", buffering=0)
+        env = dict(os.environ)
+        env["PYTHONPATH"] = str(APP_ROOT)
+        proc = subprocess.Popen(
+            [sys.executable, "-B", "-m", "finereport_mcp.updater", "--run-job", job_id],
+            cwd=str(APP_ROOT), env=env, stdout=lf, stderr=subprocess.STDOUT, start_new_session=True, close_fds=True,
+        )
+    except BaseException as exc:
+        if lf is not None:
+            try:
+                lf.close()
+            except Exception:
+                pass
+        err_msg = f"更新子进程启动失败：{type(exc).__name__}: {str(exc)[:200]}"
+        ts_now = time.time()
+
+        def _fail_fn(stt):
+            cur = stt.get("job") or {}
+            if cur.get("id") == job_id:
+                logs = list(cur.get("logs") or [])
+                logs.append(f"[{datetime.now().strftime('%H:%M:%S')}] {err_msg}")
+                cur.update({
+                    "status": "failed",
+                    "step": "failed",
+                    "progress": 100,
+                    "message": err_msg,
+                    "logs": logs[-30:],
+                    "finished_at": _now_str(),
+                    "updated_at": _now_str(),
+                    "updated_ts": ts_now,
+                })
+                stt["job"] = cur
+            return None
+
+        _mutate_state(_fail_fn)
+        try:
+            pkg_path = job_dir / "package.bin"
+            if pkg_path.exists():
+                pkg_path.unlink()
+        except Exception:
+            pass
+        raise
+    finally:
+        if lf is not None and not lf.closed:
+            try:
+                lf.close()
+            except Exception:
+                pass
+
+    _append_job_log(job_id, f"更新子进程已启动（PID={proc.pid}），即将开始更新。浏览器与服务短暂断连属正常现象，进度会自动恢复刷新。", pid=proc.pid)
     return job_id
 
 

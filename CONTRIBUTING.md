@@ -41,7 +41,7 @@ Windows 用户也可直接双击 `run_tests.bat`。
 ## 3. 核心工程规范
 
 1. **Python 源码零 `#` 注释**：`finereport_mcp/`、`tests/test_core_unit.py` 与 `scripts/*.py` 内严禁使用 `#` 注释；接口契约请写在 docstring 中，架构决策与设计护栏请补充到 `docs/ARCHITECTURE.md`。该规则由 `scripts/check_oss_hygiene.py` 强制校验。
-2. **纯原生、零构建、零 CDN 前端**：`static/index.html` 不引入 Node.js 打包工具链，也不引用任何外部 HTTP(S) CDN 脚本或样式表；修改管理后台表单时请保持 `SETTINGS_SCHEMA` 对应的 `cfg-*` 元素 ID 稳定。
+2. **纯原生、零构建、零 CDN 前端**：`static/index.html`（页面结构）、`static/css/`（基础样式与主题）与 `static/js/`（业务脚本与主题切换）均不引入 Node.js 打包工具链，也不引用任何外部 HTTP(S) CDN 脚本或样式表；修改管理后台表单时请保持 `SETTINGS_SCHEMA` 对应的 `cfg-*` 元素 ID 稳定。
 3. **MCP 工具契约与体积预算**：对外保持 7 个 MCP Tools 契约（`whoami`、`list_my_reports`、`ask_report`、`inspect_report_params`、`query_report`、`analyze_report`、`export_report`），并确保 `instructions < 1000` 字符、`tools/list < 8800` 字符（CI 在 Python 3.10 上校验）。
 4. **100% 脱敏**：所有文档、测试用例与示例配置仅允许使用 `127.0.0.1`、`example.com` 或 `your-finereport-host`，严禁提交内部 IP、真实员工姓名/账号、内部报表名或 SSH/跳板机信息。
 5. **纯 Unix `LF` 换行**：新建或修改的 `.md`、`.py`、`.sh`、`.yml` 文件统一使用 `LF`（`\n`）换行符。

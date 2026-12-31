@@ -21,7 +21,7 @@
 | `finereport_mcp/database.py` | SQLite WAL 数据访问层、多服务器配置、加密共享缓存与全渠道审计日志 |
 | `finereport_mcp/crypto.py` | Fernet 对称加解密（`enc:...`）与 SHA-256 哈希工具 |
 | `finereport_mcp/updater.py` | 在线/离线热更新器：包校验、预检、备份、重启与 45s 健康检查自动回滚 |
-| `static/index.html` | 零构建、零 CDN 的原生 Web 门户、水印层与管理配置中心 |
+| `static/index.html`、`static/css/`、`static/js/` | 零构建、零 CDN 的原生 Web 门户（HTML 与外部 CSS/JS 拆分维护，支持多主题与自定义 Logo）、水印层与管理配置中心 |
 
 ---
 

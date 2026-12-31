@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import io
 import json
+import re
 import sys
 import tarfile
 import tempfile
@@ -101,7 +102,7 @@ def _collect_release_files() -> List[Path]:
     return files
 
 
-def _build_tarball(archive_path: Path, top_dir: str, files: List[Path]) -> None:
+def _build_tarball(archive_path: Path, top_dir: str, files: List[Path], version: str) -> None:
     now_ts = int(datetime.now(timezone.utc).timestamp())
     added_dirs = set()
     with tarfile.open(archive_path, mode="w:gz", format=tarfile.PAX_FORMAT) as tf:
@@ -140,6 +141,28 @@ def _build_tarball(archive_path: Path, top_dir: str, files: List[Path]) -> None:
             raw = src.read_bytes()
             if _should_normalize_lf(src):
                 raw = raw.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
+
+            rel_posix = rel.as_posix()
+            if rel_posix in ("finereport_mcp/updater.py", "pyproject.toml"):
+                text = raw.decode("utf-8")
+                if rel_posix == "finereport_mcp/updater.py":
+                    text, replaced = re.subn(
+                        r"""APP_VERSION\s*=\s*["'][^"']*["']""",
+                        lambda _m: f'APP_VERSION = "{version}"',
+                        text,
+                        count=1,
+                    )
+                    if replaced != 1:
+                        raise RuntimeError("APP_VERSION assignment not found in finereport_mcp/updater.py")
+                else:
+                    text = re.sub(
+                        r"""^version[ \t]*=[ \t]*["'][^"']*["']""",
+                        lambda _m: f'version = "{version}"',
+                        text,
+                        count=1,
+                        flags=re.MULTILINE,
+                    )
+                raw = text.encode("utf-8")
 
             info = tarfile.TarInfo(name=f"{top_dir}/{arc_rel}")
             info.type = tarfile.REGTYPE
@@ -201,7 +224,7 @@ def main() -> int:
     manifest_path = out_dir / "manifest.json"
 
     files = _collect_release_files()
-    _build_tarball(archive_path, top_dir, files)
+    _build_tarball(archive_path, top_dir, files, version)
     validation = _self_validate_archive(archive_path)
     sha256_hex = updater._sha256_file(archive_path).lower()
 
