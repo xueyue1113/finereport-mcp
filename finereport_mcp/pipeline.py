@@ -45,6 +45,7 @@ from .analytics import (
 )
 from .parser import datasets_to_csv_text, datasets_to_xlsx_bytes
 from .sanitizer import (
+    decode_csv_text_strict,
     mask_csv_chunks_stream,
     mask_csv_text,
     mask_rows_by_rules,
@@ -252,8 +253,41 @@ _EXPORT_STREAM_IDLE_TIMEOUT = 60.0
 _EXPORT_DISK_SWEEP_MAX_FILES = 200
 
 
+def _export_max_buffer_bytes() -> int:
+    try:
+        mb = float(os.environ.get("FR_MCP_MAX_EXPORT_BUFFER_MB", "512") or "512")
+        if mb <= 0:
+            mb = 512.0
+        return int(mb * 1024 * 1024)
+    except (TypeError, ValueError):
+        return 512 * 1024 * 1024
+
+
+_EXPORT_MAX_BUFFER_BYTES = _export_max_buffer_bytes()
+
+
 class _ExportTooLarge(Exception):
     pass
+
+
+def _mask_sig_from_settings(settings: Dict[str, Any]) -> Tuple[bool, Any]:
+    return (bool(settings.get("field_mask_enabled", True)), settings.get("mask_field_rules") or [])
+
+
+def _get_settings_version_safe() -> Optional[int]:
+    try:
+        return int(db.get_settings_version())
+    except Exception:
+        return None
+
+
+def _settings_version_unchanged(expected_version: Optional[int]) -> bool:
+    if expected_version is None:
+        return True
+    try:
+        return int(db.get_settings_version()) == int(expected_version)
+    except Exception:
+        return False
 
 
 def _export_cache_key(
@@ -262,14 +296,16 @@ def _export_cache_key(
     fmt_norm: str,
     extype: str,
     params_resolved: Dict[str, Any],
+    mask_sig: Optional[Any] = None,
 ) -> str:
     """导出结果短期缓存键：同人 + 同实例 + 同报表 + 同格式/类型 + 同生效参数 + 当前字段脱敏配置签名。"""
     info = token_info or {}
-    try:
-        _st = db.get_settings()
-        mask_sig = (bool(_st.get("field_mask_enabled", True)), _st.get("mask_field_rules") or [])
-    except Exception:
-        mask_sig = None
+    if mask_sig is None:
+        try:
+            _st = db.get_settings()
+            mask_sig = _mask_sig_from_settings(_st)
+        except Exception:
+            mask_sig = None
     raw = json.dumps(
         {
             "s": str(info.get("server_id") or ""),
@@ -505,8 +541,9 @@ def _export_lease_key(cache_key: str) -> str:
     return "exlease:" + hashlib.sha256(str(cache_key).encode("utf-8")).hexdigest()
 
 
-def _export_lease_acquire_sync(lease_key: str) -> Optional[str]:
+def _export_lease_acquire_sync(lease_key: str, ttl_s: Optional[float] = None) -> Optional[str]:
     now_ts = time.time()
+    eff_ttl = float(ttl_s) if ttl_s is not None else float(_EXPORT_LEASE_TTL)
     token = f"{os.getpid()}:{time.time_ns()}"
     state_val = json.dumps({"pid": os.getpid(), "ts": now_ts, "token": token}, separators=(",", ":"))
     try:
@@ -516,7 +553,7 @@ def _export_lease_acquire_sync(lease_key: str) -> Optional[str]:
                 "SELECT updated_at FROM runtime_guard_state WHERE guard_key = ?",
                 (lease_key,),
             ).fetchone()
-            if row is not None and (now_ts - float(row[0] or 0.0)) <= float(_EXPORT_LEASE_TTL):
+            if row is not None and (now_ts - float(row[0] or 0.0)) <= eff_ttl:
                 conn.rollback()
                 return ""
             conn.execute(
@@ -646,7 +683,7 @@ async def _export_lease_heartbeat(lease_key: str, token: str):
         hb.stop_sync()
         if lease_key and token:
             try:
-                await asyncio.to_thread(_export_lease_release_sync, lease_key, token)
+                _export_lease_release_sync(lease_key, token)
             except BaseException:
                 pass
 
@@ -740,15 +777,54 @@ async def _export_wait_for_peer_cache(cache_key: str, timeout_s: float) -> Optio
         await asyncio.sleep(min(max(0.01, float(_EXPORT_LEASE_POLL_INTERVAL)), rem))
 
 
+async def _export_lease_acquire_cancellable(lease_key: str, ttl_s: Optional[float] = None) -> Optional[str]:
+    """在线程中执行同步租约获取；若协程被取消，后台守护线程等待线程完成后立即按 token 释放租约，杜绝孤儿租约。"""
+    box: Dict[str, Any] = {}
+    done_ev = threading.Event()
+
+    def _job() -> None:
+        try:
+            box["tok"] = _export_lease_acquire_sync(lease_key, ttl_s)
+        except BaseException as exc:
+            box["err"] = exc
+        finally:
+            done_ev.set()
+
+    th = threading.Thread(target=_job, name="fr-lease-acquire", daemon=True)
+    th.start()
+    try:
+        while not done_ev.is_set():
+            await asyncio.sleep(0.01)
+        if "err" in box:
+            raise box["err"]
+        return box.get("tok")
+    except asyncio.CancelledError:
+        def _release_when_done() -> None:
+            try:
+                done_ev.wait(timeout=30.0)
+                tok = box.get("tok")
+                if tok:
+                    _export_lease_release_sync(lease_key, str(tok))
+            except BaseException:
+                pass
+
+        try:
+            t_cleanup = threading.Thread(target=_release_when_done, name="fr-lease-cancel-clean", daemon=True)
+            t_cleanup.start()
+        except Exception:
+            pass
+        raise
+
+
 async def _export_lease_acquire_or_wait_peer(cache_key: str, lease_key: str) -> Tuple[str, Optional[Tuple[str, str, bytes]]]:
     if not lease_key:
         return "", None
-    token = await asyncio.to_thread(_export_lease_acquire_sync, lease_key)
+    token = await _export_lease_acquire_cancellable(lease_key)
     for _attempt in range(3):
         if token is not None:
             break
         await asyncio.sleep(0.1 * (_attempt + 1))
-        token = await asyncio.to_thread(_export_lease_acquire_sync, lease_key)
+        token = await _export_lease_acquire_cancellable(lease_key)
     if token is None:
         raise HTTPException(status_code=503, detail="导出租约数据库暂时不可用，请稍后重试")
     if token:
@@ -762,7 +838,7 @@ async def _export_lease_acquire_or_wait_peer(cache_key: str, lease_key: str) -> 
     if hit is not None:
         return "", hit
     while True:
-        token = await asyncio.to_thread(_export_lease_acquire_sync, lease_key)
+        token = await _export_lease_acquire_cancellable(lease_key)
         if token:
             return str(token), None
         hit = await _export_cache_get_async(cache_key)
@@ -792,6 +868,7 @@ async def _consume_export_stream_capped(
     user_name: str,
     cap_bytes: int,
     hb: Optional[_ExportLeaseHeartbeat] = None,
+    settings_snapshot: Optional[Dict[str, Any]] = None,
 ) -> bytes:
     buf = bytearray()
     total = 0
@@ -821,10 +898,12 @@ async def _consume_export_stream_capped(
             except BaseException:
                 pass
     data = bytes(buf)
-    try:
-        _st = db.get_settings()
-    except Exception:
-        _st = {}
+    _st = settings_snapshot
+    if _st is None:
+        try:
+            _st = db.get_settings()
+        except Exception:
+            _st = {}
     rules = _st.get("mask_field_rules") or []
     mask_on = bool(_st.get("field_mask_enabled", True) and rules)
     if fmt_norm == "excel":
@@ -839,10 +918,10 @@ async def _consume_export_stream_capped(
                 _stamp_worksheet_xml,
             )
         except Exception as exc:
-            if mask_on:
-                raise HTTPException(status_code=500, detail="预生成导出字段脱敏失败，已放弃缓存") from exc
-    elif mask_on:
-        txt = data.decode("utf-8-sig", errors="replace")
+            if mask_on or isinstance(exc, ValueError):
+                raise HTTPException(status_code=500, detail="预生成导出字段脱敏/格式校验失败，已放弃缓存") from exc
+    elif mask_on and not data.startswith(b"PK\x03\x04"):
+        txt = decode_csv_text_strict(data)
         txt_m, _mc = await _run_cpu_thread(mask_csv_text, txt, rules)
         data = txt_m.encode("utf-8-sig")
     return data
@@ -861,15 +940,17 @@ async def _prefetch_export_job(
     hb: Optional[_ExportLeaseHeartbeat] = None
     me = asyncio.current_task()
     settings: Dict[str, Any] = {}
+    settings_version: Optional[int] = None
     try:
         settings = db.get_settings()
+        settings_version = _get_settings_version_safe()
         server, server_id, user_id, user_name, dept_id = _resolve_user_ctx(token_info)
         params = {k: v for k, v in (raw_params or {}).items() if v is not None}
         expand_raw = params.pop("__expand_all__", "")
         expand_list = [x.strip() for x in str(expand_raw).split(",") if x.strip()] if expand_raw else None
         params_resolved, _notes = await resolve_biz_params(token_info, server, target, params, expand_all=expand_list)
         extype = str(settings.get("excel_export_type") or "").strip().lower()
-        key = _export_cache_key(token_info, target["entry_id"], fmt_norm, extype, params_resolved)
+        key = _export_cache_key(token_info, target["entry_id"], fmt_norm, extype, params_resolved, mask_sig=_mask_sig_from_settings(settings))
         if await _export_cache_get_async(key) is not None or key in _EXPORT_INFLIGHT:
             return
         _EXPORT_INFLIGHT[key] = me
@@ -892,9 +973,10 @@ async def _prefetch_export_job(
                 float(settings.get("export_timeout_seconds", 240)), fmt_norm,
             )
             data = await _consume_export_stream_capped(
-                inner_gen, fmt_norm, str(user_id or ""), str(user_name or ""), _EXPORT_RESULT_CACHE_MAX_BYTES, hb=hb
+                inner_gen, fmt_norm, str(user_id or ""), str(user_name or ""), _EXPORT_RESULT_CACHE_MAX_BYTES, hb=hb,
+                settings_snapshot=settings,
             )
-            if hb is None or not hb.state.get("lost"):
+            if (hb is None or not hb.state.get("lost")) and _settings_version_unchanged(settings_version):
                 await _export_cache_put_async(key, filename, media_type, data)
         finally:
             if sem_taken:
@@ -912,7 +994,7 @@ async def _prefetch_export_job(
             hb.stop_sync()
         if lease_key and lease_token:
             try:
-                await asyncio.to_thread(_export_lease_release_sync, lease_key, lease_token)
+                _export_lease_release_sync(lease_key, lease_token)
             except Exception:
                 pass
         if key and me is not None and _EXPORT_INFLIGHT.get(key) is me:
@@ -945,6 +1027,35 @@ _FR_SESSION_SAVE_SEQ = [0]
 _FR_SESSION_LOCK = threading.RLock()
 _FR_SESSION_MAX_PER_USER = 8
 _FR_SESSION_BG_TASKS: set = set()
+_REUSABLE_SID_CLOSE_DELAY_SEC = 600.0
+_FR_SESSION_CLOSE_TIMERS: Dict[str, threading.Timer] = {}
+_FR_SESSION_LAST_LOADED: Dict[str, float] = {}
+
+
+def _schedule_delayed_close_fr_session(server_base: str, fr_token: str, sid: Any, delay_s: float) -> None:
+    """通过守护 Timer 延迟关闭刚被替换但仍可能被在途导出读取的帆软会话（与立即 best-effort 关闭区分）。"""
+    s_val = str(sid or "")
+    if not server_base or not fr_token or not s_val:
+        return
+
+    def _fire() -> None:
+        with _FR_SESSION_LOCK:
+            _FR_SESSION_CLOSE_TIMERS.pop(s_val, None)
+        try:
+            asyncio.run(_close_fr_session_best_effort(str(server_base), str(fr_token), s_val))
+        except Exception:
+            pass
+
+    try:
+        with _FR_SESSION_LOCK:
+            if s_val in _FR_SESSION_CLOSE_TIMERS:
+                return
+            t = threading.Timer(max(0.05, float(delay_s)), _fire)
+            t.daemon = True
+            _FR_SESSION_CLOSE_TIMERS[s_val] = t
+            t.start()
+    except Exception:
+        pass
 
 
 def _fr_session_state_key(server_id: str, user_id: str, entry_id: str, params_resolved: Dict[str, Any]) -> str:
@@ -1111,20 +1222,39 @@ def _save_reusable_fr_session(
                     )
                 conn.commit()
         for _csid in close_sids:
-            _schedule_close_fr_session_best_effort(server_base, fr_token, _csid)
+            last_load = _FR_SESSION_LAST_LOADED.get(_csid, 0.0)
+            elapsed_since_load = now_ts - last_load if last_load else 1e12
+            delay_s = float(_REUSABLE_SID_CLOSE_DELAY_SEC)
+            if last_load and elapsed_since_load < delay_s:
+                _schedule_delayed_close_fr_session(server_base, fr_token, _csid, max(0.05, delay_s - elapsed_since_load))
+            else:
+                _schedule_close_fr_session_best_effort(server_base, fr_token, _csid)
     except Exception:
         pass
 
 
 def _load_reusable_fr_session(server_id: str, user_id: str, entry_id: str, params_resolved: Dict[str, Any]) -> Optional[str]:
     try:
-        g = db.get_guard_state(_fr_session_state_key(server_id, user_id, entry_id, params_resolved))
+        key = _fr_session_state_key(server_id, user_id, entry_id, params_resolved)
+        g = db.get_guard_state(key)
         if not g:
             return None
         val, ts = g
-        if not val or (time.time() - float(ts or 0)) > _fr_session_reuse_ttl():
+        now_t = time.time()
+        if not val or (now_t - float(ts or 0)) > _fr_session_reuse_ttl():
             return None
-        return str(val)
+        s_val = str(val)
+        _FR_SESSION_LAST_LOADED[s_val] = now_t
+        try:
+            with db._conn() as conn:
+                conn.execute(
+                    "UPDATE runtime_guard_state SET updated_at = ? WHERE guard_key = ? AND state_value = ?",
+                    (now_t, key, s_val),
+                )
+                conn.commit()
+        except Exception:
+            pass
+        return s_val
     except Exception:
         return None
 
@@ -1578,61 +1708,88 @@ async def _renew_user_fr_session(token_info: Dict[str, Any], server: Dict[str, A
         _fr_renew_locks[lock_key] = lock
 
     async with lock:
-        sess = db.get_user_fr_session(sid, uid)
+        renew_lease_key = f"frrenew:{sid}:{uid}"
+        renew_lease_tok = ""
+        try:
+            t_wait0 = time.monotonic()
+            while True:
+                sess = db.get_user_fr_session(sid, uid)
+                if sess and sess.get("fr_auth_token") and sess["fr_auth_token"] != old_tok and not _is_fr_token_jwt_expired(sess["fr_auth_token"]):
+                    reused_fr = sess["fr_auth_token"]
+                    token_info["fr_auth_token"] = reused_fr
+                    t_hash = str(token_info.get("token_hash") or "")
+                    if t_hash:
+                        await asyncio.to_thread(db.update_token_fr_auth, t_hash, reused_fr)
+                    return reused_fr
+                tok = await _export_lease_acquire_cancellable(renew_lease_key, 30.0)
+                if tok:
+                    renew_lease_tok = tok
+                    break
+                if time.monotonic() - t_wait0 >= 15.0:
+                    break
+                await asyncio.sleep(0.2)
 
-        if sess and sess.get("fr_auth_token") and sess["fr_auth_token"] != old_tok and not _is_fr_token_jwt_expired(sess["fr_auth_token"]):
-            reused_fr = sess["fr_auth_token"]
-            token_info["fr_auth_token"] = reused_fr
+            sess = db.get_user_fr_session(sid, uid)
+
+            if sess and sess.get("fr_auth_token") and sess["fr_auth_token"] != old_tok and not _is_fr_token_jwt_expired(sess["fr_auth_token"]):
+                reused_fr = sess["fr_auth_token"]
+                token_info["fr_auth_token"] = reused_fr
+                t_hash = str(token_info.get("token_hash") or "")
+                if t_hash:
+                    await asyncio.to_thread(db.update_token_fr_auth, t_hash, reused_fr)
+                return reused_fr
+
+            if not sess or not sess.get("password"):
+                await _safe_write_audit({
+                    "server_id": sid, "user_id": uid, "user_name": token_info.get("user_name", ""),
+                    "channel": "MCP", "action": "upstream_auth_expired", "target": "fr_session",
+                    "risk_level": "WARN",
+                    "detail": "帆软上游会话失效，未保存自动续期凭据（需重新 OAuth 授权一次）",
+                })
+                raise HTTPException(
+                    status_code=401,
+                    detail=_reauth_guide_message("上游 Token 过期或被新登录互踢", "当前会话未保存自动续期凭据，需先授权一次"),
+                )
+
+            uname = sess.get("username") or uid
+            try:
+                login_res = await login_finereport(
+                    server["base_url"],
+                    uname,
+                    sess["password"],
+                    auth_mode=server.get("auth_mode") or "auto",
+                )
+            except Exception as exc:
+                await _safe_write_audit({
+                    "server_id": sid, "user_id": uid, "user_name": token_info.get("user_name", ""),
+                    "channel": "MCP", "action": "upstream_auth_expired", "target": "fr_relogin_failed",
+                    "risk_level": "WARN",
+                    "detail": f"帆软上游自动重登失败: {str(exc)[:160]}",
+                })
+                raise HTTPException(
+                    status_code=401,
+                    detail=_reauth_guide_message("上游 Token 失效", f"用已存凭据重登帆软被拒：{str(exc)[:120]}（密码可能已修改或账号状态变更）"),
+                )
+
+            new_fr = login_res["fr_auth_token"]
+            await asyncio.to_thread(db.save_user_fr_session, sid, uid, fr_auth_token=new_fr, username=uname)
+            token_info["fr_auth_token"] = new_fr
             t_hash = str(token_info.get("token_hash") or "")
             if t_hash:
-                await asyncio.to_thread(db.update_token_fr_auth, t_hash, reused_fr)
-            return reused_fr
-
-        if not sess or not sess.get("password"):
+                await asyncio.to_thread(db.update_token_fr_auth, t_hash, new_fr)
             await _safe_write_audit({
                 "server_id": sid, "user_id": uid, "user_name": token_info.get("user_name", ""),
-                "channel": "MCP", "action": "upstream_auth_expired", "target": "fr_session",
-                "risk_level": "WARN",
-                "detail": "帆软上游会话失效，未保存自动续期凭据（需重新 OAuth 授权一次）",
+                "channel": "MCP", "action": "upstream_session_renewed", "target": "fr_session",
+                "risk_level": "NORMAL",
+                "detail": "检测到帆软上游 Token 失效，已使用加密保存的凭据单飞自动续期并同步全部会话",
             })
-            raise HTTPException(
-                status_code=401,
-                detail=_reauth_guide_message("上游 Token 过期或被新登录互踢", "当前会话未保存自动续期凭据，需先授权一次"),
-            )
-
-        uname = sess.get("username") or uid
-        try:
-            login_res = await login_finereport(
-                server["base_url"],
-                uname,
-                sess["password"],
-                auth_mode=server.get("auth_mode") or "auto",
-            )
-        except Exception as exc:
-            await _safe_write_audit({
-                "server_id": sid, "user_id": uid, "user_name": token_info.get("user_name", ""),
-                "channel": "MCP", "action": "upstream_auth_expired", "target": "fr_relogin_failed",
-                "risk_level": "WARN",
-                "detail": f"帆软上游自动重登失败: {str(exc)[:160]}",
-            })
-            raise HTTPException(
-                status_code=401,
-                detail=_reauth_guide_message("上游 Token 失效", f"用已存凭据重登帆软被拒：{str(exc)[:120]}（密码可能已修改或账号状态变更）"),
-            )
-
-        new_fr = login_res["fr_auth_token"]
-        await asyncio.to_thread(db.save_user_fr_session, sid, uid, fr_auth_token=new_fr, username=uname)
-        token_info["fr_auth_token"] = new_fr
-        t_hash = str(token_info.get("token_hash") or "")
-        if t_hash:
-            await asyncio.to_thread(db.update_token_fr_auth, t_hash, new_fr)
-        await _safe_write_audit({
-            "server_id": sid, "user_id": uid, "user_name": token_info.get("user_name", ""),
-            "channel": "MCP", "action": "upstream_session_renewed", "target": "fr_session",
-            "risk_level": "NORMAL",
-            "detail": "检测到帆软上游 Token 失效，已使用加密保存的凭据单飞自动续期并同步全部会话",
-        })
-        return new_fr
+            return new_fr
+        finally:
+            if renew_lease_tok:
+                try:
+                    _export_lease_release_sync(renew_lease_key, renew_lease_tok)
+                except Exception:
+                    pass
 
 
 class UpstreamReauthRequiredError(HTTPException):
@@ -4390,6 +4547,8 @@ async def prepare_export_excel_stream_secure(
     t0 = time.time()
     params = {k: v for k, v in (raw_params or {}).items() if v is not None}
     settings = db.get_settings()
+    settings_version = _get_settings_version_safe()
+    settings_mask_sig = _mask_sig_from_settings(settings)
     server, server_id, user_id, user_name, dept_id = _resolve_user_ctx(token_info)
     await _enforce_query_gates(settings, entry_id, params, channel, client_ip, user_agent, server_id, user_id, user_name, dept_id)
     target = await _require_visible_target(token_info, server, server_id, user_id, user_name, dept_id, entry_id, params, channel, client_ip, user_agent, f"越权导出 Excel 拦截：entry_id={entry_id}")
@@ -4469,7 +4628,7 @@ async def prepare_export_excel_stream_secure(
         params, _exp_notes = await resolve_biz_params(token_info, server, target, params, expand_all=expand_list)
     finally:
         _param_probe_fail_closed_override.reset(_fc_tok)
-    cache_key = _export_cache_key(token_info, target["entry_id"], fmt_norm, extype, params)
+    cache_key = _export_cache_key(token_info, target["entry_id"], fmt_norm, extype, params, mask_sig=settings_mask_sig)
 
     def _cached_stream_gen(fn_c: str, data_c: bytes, cross_worker: bool = False) -> AsyncIterator[bytes]:
         async def _gen() -> AsyncIterator[bytes]:
@@ -4509,22 +4668,13 @@ async def prepare_export_excel_stream_secure(
 
     lease_key = _export_lease_key(cache_key)
     lease_token = ""
-    if lease_key:
-        lease_token, peer_hit = await _export_lease_acquire_or_wait_peer(cache_key, lease_key)
-        if peer_hit is not None:
-            cfn, cmt, cdata = peer_hit
-            return cfn, cmt, _cached_stream_gen(cfn, cdata, True), audit_id
-        if not lease_token:
-            lease_token = ""
-
     export_sem = _get_export_semaphore(int(settings.get("max_concurrent_exports", 12)))
-    hb = _ExportLeaseHeartbeat(lease_key, lease_token) if (lease_key and lease_token) else None
     stream_st: Dict[str, Any] = {
         "sem": export_sem,
         "sem_held": False,
-        "lease_key": lease_key if lease_token else "",
-        "lease_token": lease_token,
-        "hb": hb,
+        "lease_key": "",
+        "lease_token": "",
+        "hb": None,
         "inner_gen": None,
         "closed": False,
         "started": False,
@@ -4532,6 +4682,16 @@ async def prepare_export_excel_stream_secure(
     }
     handed_off = False
     try:
+        if lease_key:
+            lease_token, peer_hit = await _export_lease_acquire_or_wait_peer(cache_key, lease_key)
+            if peer_hit is not None:
+                cfn, cmt, cdata = peer_hit
+                return cfn, cmt, _cached_stream_gen(cfn, cdata, True), audit_id
+            if lease_token:
+                stream_st["lease_key"] = lease_key
+                stream_st["lease_token"] = str(lease_token)
+        hb = _ExportLeaseHeartbeat(lease_key, stream_st["lease_token"]) if (stream_st["lease_key"] and stream_st["lease_token"]) else None
+        stream_st["hb"] = hb
         if hb is not None:
             await hb.start()
         try:
@@ -4629,7 +4789,7 @@ async def prepare_export_excel_stream_secure(
                             chunks_hold = []
                     yield chunk
                 csv_completed = True
-                if csv_completed and can_cache and (hb is None or not hb.state.get("lost")):
+                if csv_completed and can_cache and (hb is None or not hb.state.get("lost")) and _settings_version_unchanged(settings_version):
                     try:
                         data_all = b"".join(chunks_hold)
                         await _export_cache_put_async(cache_key, filename, media_type, data_all)
@@ -4637,7 +4797,15 @@ async def prepare_export_excel_stream_secure(
                         pass
                 return
             spool = tempfile.SpooledTemporaryFile(max_size=64 * 1024 * 1024)
+            spool_total = 0
+            max_buf_bytes = int(_EXPORT_MAX_BUFFER_BYTES or 0)
             async for chunk in tracked:
+                spool_total += len(chunk)
+                if max_buf_bytes > 0 and spool_total > max_buf_bytes:
+                    raise HTTPException(
+                        status_code=413,
+                        detail=f"导出文件体积超过网关缓冲上限（{max_buf_bytes / 1048576:.0f} MB），已中止导出并释放资源",
+                    )
                 await asyncio.to_thread(spool.write, chunk)
 
             spool.seek(0)
@@ -4656,16 +4824,22 @@ async def prepare_export_excel_stream_secure(
                     _stamp_worksheet_xml,
                 )
             except Exception as exc:
-                if do_mask:
-                    raise HTTPException(status_code=500, detail=f"导出文件字段脱敏处理失败，已阻断未脱敏文件下发（{type(exc).__name__}）") from exc
+                if do_mask or isinstance(exc, ValueError):
+                    raise HTTPException(status_code=500, detail=f"导出文件字段脱敏/格式校验失败，已阻断未脱敏文件下发（{type(exc).__name__}）") from exc
                 stamped = raw_b
+            finally:
+                del raw_b
+            try:
+                await asyncio.to_thread(spool.close)
+            except Exception:
+                pass
             _proc_ms = int((time.time() - _t_proc0) * 1000)
             if do_mask:
                 stage_timings["mask_ms"] = _proc_ms
             stage_timings["mask_cells"] = mask_cells
             try:
                 stage_timings["stamp_ms"] = _proc_ms
-                if (hb is None or not hb.state.get("lost")) and len(stamped) <= _EXPORT_RESULT_CACHE_MAX_BYTES:
+                if (hb is None or not hb.state.get("lost")) and len(stamped) <= _EXPORT_RESULT_CACHE_MAX_BYTES and _settings_version_unchanged(settings_version):
                     await _export_cache_put_async(cache_key, filename, media_type, stamped)
                 mc_note = f"，字段脱敏 {mask_cells} 格" if mask_export_on and mask_rules else ""
                 await _run_audit_db(db.update_audit_detail,

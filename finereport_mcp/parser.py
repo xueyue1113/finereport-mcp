@@ -2,6 +2,7 @@ import bisect
 import csv
 import datetime
 import io
+import posixpath
 import re
 import warnings
 import xml.etree.ElementTree as ET
@@ -934,11 +935,39 @@ def _detect_xlsx_percent_cols(raw_bytes: bytes) -> Dict[int, Set[int]]:
                 return result
 
             sheet_entries: List[Tuple[int, str]] = []
-            for n in names:
-                m = re.fullmatch(r"xl/worksheets/sheet(\d+)\.xml", n)
-                if m:
-                    sheet_entries.append((int(m.group(1)) - 1, n))
-            sheet_entries.sort()
+            try:
+                wb_root = ET.fromstring(zf.read("xl/workbook.xml"))
+                rels_root = ET.fromstring(zf.read("xl/_rels/workbook.xml.rels"))
+                rel_map: Dict[str, str] = {}
+                for rel_el in rels_root.iter():
+                    rid = rel_el.attrib.get("Id")
+                    tgt = rel_el.attrib.get("Target")
+                    if rid and tgt:
+                        rel_map[rid] = tgt
+                wb_ns = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
+                rid_attr = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}id"
+                sheets_el = wb_root.find(f"{wb_ns}sheets")
+                if sheets_el is not None:
+                    for tab_idx, sh_el in enumerate(sheets_el.findall(f"{wb_ns}sheet")):
+                        rid = sh_el.attrib.get(rid_attr) or sh_el.attrib.get("r:id")
+                        target = rel_map.get(rid or "", "")
+                        if not target:
+                            continue
+                        target = target.replace("\\", "/").split("#", 1)[0].strip()
+                        if target.startswith("/"):
+                            entry_path = posixpath.normpath(target.lstrip("/"))
+                        else:
+                            entry_path = posixpath.normpath(posixpath.join("xl", target))
+                        if entry_path in names:
+                            sheet_entries.append((tab_idx, entry_path))
+            except Exception:
+                sheet_entries = []
+            if not sheet_entries:
+                for n in names:
+                    m = re.fullmatch(r"xl/worksheets/sheet(\d+)\.xml", n)
+                    if m:
+                        sheet_entries.append((int(m.group(1)) - 1, n))
+                sheet_entries.sort()
 
             row_tag = f"{ns}row"
             col_tag = f"{ns}col"

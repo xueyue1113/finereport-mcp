@@ -47,6 +47,11 @@ _req_locks: Dict[str, asyncio.Lock] = {}
 _VERIFIER_RE = re.compile(r"[A-Za-z0-9._~-]{43,128}")
 _CHALLENGE_RE = re.compile(r"[A-Za-z0-9_-]{43,128}")
 _REPLAY_GRACE_SECONDS = 30.0
+_REG_RATE_LIMIT = 30
+_REG_RATE_WINDOW = 60.0
+_reg_rate_hits: Dict[str, List[float]] = {}
+_SAFE_SCHEME = ("http", "https")
+_HOST_SAFE_RE = re.compile(r"[A-Za-z0-9._\-:\[\]]+")
 
 
 class _RefreshCASConflict(Exception):
@@ -70,8 +75,16 @@ def _base_url(request: Request) -> str:
     if configured:
         return configured
     fwd_proto = request.headers.get("x-forwarded-proto")
-    scheme = (fwd_proto or request.url.scheme or "http").split(",")[0].strip()
-    host = request.headers.get("host") or request.url.netloc
+    req_scheme = str(request.url.scheme or "http").split(",")[0].strip().lower()
+    if req_scheme not in _SAFE_SCHEME:
+        req_scheme = "http"
+    scheme = (fwd_proto or req_scheme).split(",")[0].strip().lower()
+    if scheme not in _SAFE_SCHEME:
+        scheme = req_scheme
+    host = (request.headers.get("host") or "").strip()
+    if not host or not _HOST_SAFE_RE.fullmatch(host):
+        candidate = str(request.url.netloc or "").strip()
+        host = candidate if candidate and _HOST_SAFE_RE.fullmatch(candidate) else "localhost"
     return f"{scheme}://{host}"
 
 
@@ -399,6 +412,19 @@ def create_oauth_router() -> APIRouter:
             body = await request.json()
         except Exception:
             return _oauth_error("注册请求必须是 JSON")
+        if not isinstance(body, dict):
+            return _oauth_error("注册请求必须是 JSON 对象")
+        client_ip = request.client.host if request.client else "unknown"
+        now_ts = time.time()
+        hits = [t for t in _reg_rate_hits.get(client_ip, []) if now_ts - t < _REG_RATE_WINDOW]
+        if len(hits) >= _REG_RATE_LIMIT:
+            _reg_rate_hits[client_ip] = hits
+            return _oauth_error("注册请求过于频繁，请稍后重试", 429)
+        hits.append(now_ts)
+        _reg_rate_hits[client_ip] = hits
+        if len(_reg_rate_hits) > 5000:
+            for ip_key in [k for k, v in list(_reg_rate_hits.items()) if not v or now_ts - v[-1] >= _REG_RATE_WINDOW][:2500]:
+                _reg_rate_hits.pop(ip_key, None)
         redirect_uris: List[str] = body.get("redirect_uris") or []
         if not isinstance(redirect_uris, list) or not redirect_uris or len(redirect_uris) > 20:
             return _oauth_error("redirect_uris 必须是非空数组")
@@ -428,8 +454,11 @@ def create_oauth_router() -> APIRouter:
                     (client_id, str(body.get("client_name") or "")[:200], json.dumps(redirect_uris), _now_str()),
                 )
                 conn.execute(
-                    "DELETE FROM oauth_clients WHERE client_id NOT IN (SELECT client_id FROM oauth_clients ORDER BY created_at DESC LIMIT ?)",
-                    (MAX_CLIENTS,),
+                    "DELETE FROM oauth_clients WHERE client_id NOT IN "
+                    "(SELECT client_id FROM oauth_clients ORDER BY created_at DESC, rowid DESC LIMIT ?) "
+                    "AND client_id NOT IN "
+                    "(SELECT DISTINCT client_id FROM oauth_refresh WHERE revoked = 0 AND expires_at > ?)",
+                    (MAX_CLIENTS, _now_str()),
                 )
 
         return JSONResponse({
@@ -756,7 +785,10 @@ def create_oauth_router() -> APIRouter:
 
             if not cid or cid != row_d["client_id"]:
                 with db._conn() as conn:
-                    conn.execute("UPDATE oauth_refresh SET revoked=1, revoked_ts=? WHERE token_hash=?", (time.time(), th))
+                    conn.execute(
+                        "UPDATE oauth_refresh SET revoked=1, revoked_ts=? WHERE token_hash=? AND revoked=0",
+                        (time.time(), th),
+                    )
                 return JSONResponse({"error": "invalid_grant", "error_description": "client_id 缺失或不匹配"}, status_code=400)
 
             if row_d["revoked"]:

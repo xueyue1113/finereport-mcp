@@ -923,7 +923,8 @@ def run() -> None:
     asyncio.run(test_50_deep_concurrency_and_contract_regressions())
     asyncio.run(test_51_audit_page_and_perf_regressions())
     asyncio.run(test_52_settings_lock_retention_tz_and_csv_lease())
-    print("\nALL 52 OFFLINE CORE UNIT TEST GROUPS PASSED!")
+    asyncio.run(test_53_bug_sweep_r6())
+    print("\nALL 53 OFFLINE CORE UNIT TEST GROUPS PASSED!")
 
 
 async def test_10_three_tier_roles_and_security_migration() -> None:
@@ -3925,7 +3926,7 @@ async def test_32_updater_module_and_api_guards() -> None:
 
     orig_http_get = updater._http_get_json
     try:
-        assert updater.get_current_version() == "1.0"
+        assert updater.get_current_version() == updater.APP_VERSION
         saved_cfg = updater.save_update_config("https://example.com/rel/manifest.json")
         assert saved_cfg["manifest_url"] == "https://example.com/rel/manifest.json"
         try:
@@ -7344,6 +7345,162 @@ async def test_52_settings_lock_retention_tz_and_csv_lease() -> None:
         pipeline._tree_cache.clear()
 
     print("PASS: 52 乐观锁/审计保留清理/时区偏移/CSV跨进程租约去重全部离线验证通过")
+
+
+async def test_53_bug_sweep_r6() -> None:
+    print("=== [53/53] 1.0.1 综合 bug 清扫回归（加密/校验/版本/精度/脱敏/协议） ===")
+    import uuid
+
+    from finereport_mcp import __version__ as pkg_ver
+    from finereport_mcp import analytics, cli, parser, sanitizer, updater
+    from finereport_mcp.database import GatewayDB
+
+    assert pkg_ver == updater.APP_VERSION, (pkg_ver, updater.APP_VERSION)
+    db = gw_main.db
+
+    fd53, p53 = tempfile.mkstemp(suffix=".db")
+    os.close(fd53)
+    tdb = GatewayDB(db_path=p53)
+    try:
+        enc53 = tdb.cipher.encrypt_secret("enc:pw123")
+        assert enc53 != "enc:pw123" and tdb.cipher.decrypt_secret(enc53) == "enc:pw123"
+        for bad_patch in (
+            {"admin_users": 123},
+            {"auditor_users": None},
+            {"alert_work_hours": [22, 6]},
+            {"alert_work_hours": [9, 9]},
+            {"alert_work_hours": [9.5, 19]},
+            {"visible_watermark_template": "{user_name.__class__}"},
+            {"visible_watermark_template": "{nonexistent}"},
+            {"visible_watermark_template": "{broken"},
+        ):
+            raised = False
+            try:
+                tdb.update_settings(bad_patch)
+            except ValueError:
+                raised = True
+            assert raised, bad_patch
+        norm_list = tdb._validate_settings_patch({"admin_users": [" Alice ", "Alice", "Bob"]}) if hasattr(tdb, "_validate_settings_patch") else None
+        if norm_list is not None:
+            assert norm_list["admin_users"] == ["Alice", "Bob"], norm_list
+
+        s_before, v_before = tdb.get_settings_with_version()
+        s_after, v_after = tdb.update_settings_with_version({"cache_ttl_seconds": s_before["cache_ttl_seconds"] + 7}, expected_version=v_before)
+        assert v_after == v_before + 1 and s_after["cache_ttl_seconds"] == s_before["cache_ttl_seconds"] + 7
+        assert tdb.get_settings_with_version()[1] == v_after
+
+        tdb.save_token("frmcp_t53_name", {"user_id": "fr_internal_999", "user_name": "Alice53", "roles": ["user"]}, server_id="default", ttl_hours=1)
+        tdb.save_token("frmcp_t53_case", {"user_id": "alice53case", "user_name": "Other", "roles": ["user"]}, server_id="default", ttl_hours=1)
+        tdb.revoke_user_tokens("ALICE53")
+        tdb.revoke_user_tokens("ALICE53CASE")
+        with tdb._conn() as conn:
+            rv53 = [r[0] for r in conn.execute("SELECT revoked FROM mcp_tokens WHERE user_id IN ('fr_internal_999','alice53case')").fetchall()]
+        assert rv53 == [1, 1], rv53
+    finally:
+        try:
+            os.unlink(p53)
+        except OSError:
+            pass
+
+    tok53 = "frmcp_test53_adm_" + uuid.uuid4().hex[:10]
+    db.save_token(tok53, {"user_id": "adm53", "user_name": "管理53", "roles": ["admin"], "is_admin": True}, server_id="default", ttl_hours=1)
+    ah = {"Authorization": f"Bearer {tok53}"}
+    try:
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=gw_main.app), base_url="http://testserver") as client:
+            ver_cur = db.get_settings_version()
+            r_inf = await client.post("/api/settings", content=b'{"_settings_version": Infinity, "cache_ttl_seconds": 300}', headers={**ah, "Content-Type": "application/json"})
+            assert r_inf.status_code == 400, (r_inf.status_code, r_inf.text)
+            r_bool = await client.post("/api/settings", json={"_settings_version": True, "cache_ttl_seconds": 300}, headers=ah)
+            assert r_bool.status_code == 400, (r_bool.status_code, r_bool.text)
+            r_adm_bad = await client.post("/api/settings", json={"admin_users": 123}, headers={**ah, "X-Settings-Version": str(ver_cur)})
+            assert r_adm_bad.status_code == 400, (r_adm_bad.status_code, r_adm_bad.text)
+            r_unknown = await client.post("/api/settings", json={"unknown_key_xyz53": 1}, headers={**ah, "X-Settings-Version": str(ver_cur)})
+            assert r_unknown.status_code == 200 and r_unknown.json()["settings_version"] == ver_cur, r_unknown.text
+            assert db.get_settings_version() == ver_cur
+            r_wm = await client.get("/api/v1/watermark-config", headers=ah)
+            assert r_wm.status_code == 200
+    finally:
+        db.revoke_token(tok53)
+
+    assert updater.is_newer_version("1.0.1", "1.0.1-rc1") is True
+    assert updater.is_newer_version("1.0.1-rc1", "1.0.1") is False
+    assert updater.is_newer_version("1.0.0+build2", "1.0.0") is False
+    assert updater.is_newer_version("1.0.1-rc2", "1.0.1-rc1") is True
+
+    wb53 = Workbook()
+    ws_price = wb53.active
+    ws_price.title = "价格表"
+    ws_price.append(["数量", "币种"])
+    ws_price.append([5, "CNY"])
+    ws_price.append([10, "CNY"])
+    ws_pct = wb53.create_sheet("占比表")
+    ws_pct.append(["占比", "备注"])
+    for v, m in ((0.2, "甲"), (0.3, "乙")):
+        ws_pct.cell(row=ws_pct.max_row + 1, column=2, value=m)
+        c = ws_pct.cell(row=ws_pct.max_row, column=1, value=v)
+        c.number_format = "0%"
+    wb53._sheets = [ws_pct, ws_price]
+    bio53 = io.BytesIO()
+    wb53.save(bio53)
+    ds53, _ = parser.parse_excel_datasets(bio53.getvalue(), engine="calamine", compute_profiles=False)
+    price_ds = next(d for d in ds53 if d.get("name") == "价格表")
+    qty_vals = [r.get("数量") for r in price_ds["rows"]]
+    assert all(not (isinstance(v, str) and v.endswith("%")) for v in qty_vals), qty_vals
+    assert [float(v) for v in qty_vals] == [5.0, 10.0], qty_vals
+
+    r_num = analytics.analyze_dataset(
+        {"name": "订单", "columns": ["订单号"], "rows": [{"订单号": "9007199254740992"}, {"订单号": "9007199254740993"}, {"订单号": "9007199254740994"}]},
+        filters=[{"column": "订单号", "op": "gt", "value": "9007199254740992"}],
+        mask_enabled=False,
+    )
+    ids_got = sorted(str(r["订单号"]) for r in r_num["rows"])
+    assert ids_got == ["9007199254740993", "9007199254740994"], ids_got
+    r_txt = analytics.analyze_dataset(
+        {"name": "销售", "columns": ["销售额"], "rows": [{"销售额": 80}, {"销售额": 120}, {"销售额": "暂无"}, {"销售额": "N/A"}]},
+        filters=[{"column": "销售额", "op": "gt", "value": 100}],
+        mask_enabled=False,
+    )
+    assert len(r_txt["rows"]) == 1, r_txt["rows"]
+    r_ovf = analytics.analyze_dataset({"name": "溢出", "columns": ["金额"], "rows": [{"金额": 1e308}, {"金额": 1e308}]}, metrics={"金额": "sum"}, mask_enabled=False)
+    json.dumps(r_ovf, allow_nan=False)
+
+    old_w_env = os.environ.get("FR_MCP_WORKERS")
+    try:
+        os.environ["FR_MCP_WORKERS"] = "abc"
+        assert cli._default_workers() == 1
+    finally:
+        if old_w_env is None:
+            os.environ.pop("FR_MCP_WORKERS", None)
+        else:
+            os.environ["FR_MCP_WORKERS"] = old_w_env
+
+    ole_err = False
+    try:
+        sanitizer.transform_xlsx_bytes(b"\xd0\xcf\x11\xe0" + b"\x00" * 512, rules=DEFAULT_MASK_RULES, mask_enabled=True)
+    except ValueError:
+        ole_err = True
+    assert ole_err
+
+    async def _gbk_src():
+        raw_gbk = "手机号,备注\r\n13812345678,北京海淀\r\n".encode("gbk")
+        for i in range(0, len(raw_gbk), 5):
+            yield raw_gbk[i:i + 5]
+
+    out_gbk = b"".join([c async for c in sanitizer.mask_csv_chunks_stream(_gbk_src(), rules=DEFAULT_MASK_RULES, enabled=True)])
+    out_txt = out_gbk.decode("utf-8-sig")
+    assert "13812345678" not in out_txt and "北京海淀" in out_txt, out_txt
+
+    async def _nul_src():
+        yield b"mobile\x00,memo\r\n13812345678,x\r\n"
+
+    nul_err = False
+    try:
+        _ = [c async for c in sanitizer.mask_csv_chunks_stream(_nul_src(), rules=DEFAULT_MASK_RULES, enabled=True)]
+    except RuntimeError:
+        nul_err = True
+    assert nul_err
+
+    print("PASS: 53 1.0.1 综合 bug 清扫回归全部离线验证通过")
 
 
 if __name__ == "__main__":

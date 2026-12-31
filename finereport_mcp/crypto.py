@@ -46,46 +46,102 @@ class TokenCipher:
 
     @staticmethod
     def _load_or_create_key_file(db_path: str) -> bytes:
+        import tempfile
+
         base_dir = os.path.dirname(db_path) or "."
         os.makedirs(base_dir, exist_ok=True)
         key_path = os.path.join(base_dir, ".secret.key")
-        if os.path.isfile(key_path):
+
+        def _read_existing() -> Optional[bytes]:
             try:
-                if os.name == "posix":
-                    os.chmod(key_path, 0o600)
+                with open(key_path, "rb") as f:
+                    data = f.read().strip()
             except OSError:
-                pass
-            with open(key_path, "rb") as f:
-                data = f.read().strip()
+                return None
             if data:
-                return data
-        generated = Fernet.generate_key()
-        try:
-            fd = os.open(key_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-        except FileExistsError:
-            for _ in range(50):
                 try:
-                    with open(key_path, "rb") as f:
-                        data = f.read().strip()
-                    if data:
-                        return data
+                    if os.name == "posix":
+                        os.chmod(key_path, 0o600)
                 except OSError:
                     pass
-                import time as _time
-                _time.sleep(0.02)
-            raise RuntimeError("Encryption key file exists but could not be read")
-        try:
-            with os.fdopen(fd, "wb") as f:
-                f.write(generated)
-                f.flush()
-                os.fsync(f.fileno())
-        except BaseException:
+                return data
+            return None
+
+        def _clean_stale_empty() -> bool:
+            """Remove a leftover 0-byte key file only after a grace window so writers in flight aren't clobbered."""
+            try:
+                st = os.stat(key_path)
+            except OSError:
+                return False
+            if st.st_size > 0 or (time.time() - st.st_mtime) <= 10.0:
+                return False
             try:
                 os.unlink(key_path)
+                return True
             except OSError:
-                pass
-            raise
-        return generated
+                return False
+
+        if os.path.isfile(key_path):
+            data = _read_existing()
+            if data:
+                return data
+            for _ in range(10):
+                time.sleep(0.05)
+                data = _read_existing()
+                if data:
+                    return data
+                if _clean_stale_empty():
+                    break
+
+        generated = Fernet.generate_key()
+        deadline = time.monotonic() + 10.0
+        while True:
+            fd, tmp_path = tempfile.mkstemp(prefix=".secret.key.", suffix=".tmp", dir=base_dir)
+            try:
+                with os.fdopen(fd, "wb") as f:
+                    f.write(generated)
+                    f.flush()
+                    os.fsync(f.fileno())
+                published = False
+                try:
+                    os.link(tmp_path, key_path)
+                    published = True
+                except FileExistsError:
+                    pass
+                except (AttributeError, NotImplementedError, OSError):
+                    try:
+                        fd2 = os.open(key_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+                    except OSError:
+                        fd2 = None
+                    if fd2 is not None:
+                        try:
+                            with os.fdopen(fd2, "wb") as f2:
+                                f2.write(generated)
+                                f2.flush()
+                                os.fsync(f2.fileno())
+                        except BaseException:
+                            try:
+                                os.unlink(key_path)
+                            except OSError:
+                                pass
+                            raise
+                        published = True
+                if published:
+                    return generated
+            finally:
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
+
+            for _ in range(40):
+                data = _read_existing()
+                if data:
+                    return data
+                _clean_stale_empty()
+                time.sleep(0.02)
+            if time.monotonic() >= deadline:
+                raise RuntimeError("Encryption key file exists but could not be read")
 
     def encrypt_bytes(self, data: bytes) -> bytes:
         return self._fernet.encrypt(data)
@@ -97,8 +153,6 @@ class TokenCipher:
         """Encrypt plaintext string, returning 'enc:<token>' (or '' if empty)."""
         if not plaintext:
             return ""
-        if plaintext.startswith(_ENC_PREFIX):
-            return plaintext
         encrypted = self._fernet.encrypt(plaintext.encode("utf-8")).decode("ascii")
         return f"{_ENC_PREFIX}{encrypted}"
 

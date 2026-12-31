@@ -1,4 +1,5 @@
 from collections import Counter
+from decimal import Decimal, InvalidOperation
 import math
 import re
 from typing import Any, Dict, List, Optional, Set, Tuple, Union
@@ -66,7 +67,9 @@ def _to_float(val: Any) -> Optional[float]:
         return None
 
 
-def _format_num(val: float) -> Union[int, float]:
+def _format_num(val: float) -> Optional[Union[int, float]]:
+    if not math.isfinite(val):
+        return None
     if abs(val - round(val)) < 1e-9:
         return int(round(val))
     return round(val, 4)
@@ -435,6 +438,16 @@ def _compare_values(left: Any, right: Any) -> int:
     lf = _to_float(left)
     rf = _to_float(right)
     if lf is not None and rf is not None:
+        try:
+            dl = Decimal(str(left).strip().rstrip("%").strip().replace(",", ""))
+            dr = Decimal(str(right).strip().rstrip("%").strip().replace(",", ""))
+            if dl < dr:
+                return -1
+            if dl > dr:
+                return 1
+            return 0
+        except (InvalidOperation, ValueError):
+            pass
         if lf < rf:
             return -1
         if lf > rf:
@@ -500,9 +513,12 @@ def _compile_filter(flt: Dict[str, Any], available_cols: Set[str], columns: List
         return _pred, {"column": col, "op": op, "value": val}
 
     if op in ("gt", "gte", "lt", "lte"):
+        numeric_bound = _to_float(val) is not None
         def _pred(row: Dict[str, Any]) -> bool:
             lv = row.get(col)
             if _is_empty(lv) or val is None:
+                return False
+            if numeric_bound and _to_float(lv) is None:
                 return False
             cmp = _compare_values(lv, val)
             if op == "gt":
@@ -543,9 +559,12 @@ def _compile_filter(flt: Dict[str, Any], available_cols: Set[str], columns: List
         if not isinstance(val, (list, tuple)) or len(val) != 2:
             raise ValueError(f"between 操作符需要 2 元列表/元组，实际收到: {val!r}")
         lo, hi = val[0], val[1]
+        numeric_range = _to_float(lo) is not None or _to_float(hi) is not None
         def _pred(row: Dict[str, Any]) -> bool:
             lv = row.get(col)
             if _is_empty(lv):
+                return False
+            if numeric_range and _to_float(lv) is None:
                 return False
             return _compare_values(lv, lo) >= 0 and _compare_values(lv, hi) <= 0
         return _pred, {"column": col, "op": op, "value": [lo, hi]}

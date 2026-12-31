@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "finereport-mcp"
-version = "1.0.0"
+version = "1.0.1"
 description = "Enterprise FineReport 11.5 MCP & AI Gateway with encrypted sessions, multi-server routing, and CPT/FRM structuring"
 readme = "README.md"
 requires-python = ">=3.10"

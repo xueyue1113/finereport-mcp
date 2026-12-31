@@ -660,13 +660,18 @@ async def get_watermark_config(request: Request, authorization: Optional[str] = 
     info = _require_token(request, authorization)
     settings = db.get_settings()
     client_ip = request.client.host if request.client else "127.0.0.1"
-    tpl = str(settings.get("visible_watermark_template") or "{user_name} ({user_id}) · {time} · {client_ip}")
-    text = tpl.format(
-        user_name=info.get("user_name", ""),
-        user_id=info.get("user_id", ""),
-        time=datetime.now().strftime("%Y-%m-%d %H:%M"),
-        client_ip=client_ip,
-    )
+    default_tpl = "{user_name} ({user_id}) · {time} · {client_ip}"
+    tpl = str(settings.get("visible_watermark_template") or default_tpl)
+    fmt_kwargs = {
+        "user_name": info.get("user_name", ""),
+        "user_id": info.get("user_id", ""),
+        "time": datetime.now().strftime("%Y-%m-%d %H:%M"),
+        "client_ip": client_ip,
+    }
+    try:
+        text = tpl.format(**fmt_kwargs)
+    except (KeyError, ValueError, IndexError):
+        text = default_tpl.format(**fmt_kwargs)
     return {
         "enabled": bool(settings.get("visible_watermark_enabled", True)),
         "opacity": float(settings.get("visible_watermark_opacity", 0.08)),
@@ -1636,19 +1641,32 @@ async def update_settings(
     if raw_version is None or str(raw_version).strip() == "":
         raw_version = body_version
     expected_version: Optional[int] = None
-    if raw_version is not None and str(raw_version).strip() != "":
+    if raw_version is not None and (not isinstance(raw_version, str) or raw_version.strip() != ""):
+        if isinstance(raw_version, bool) or (isinstance(raw_version, float) and not raw_version.is_integer()):
+            raise HTTPException(status_code=400, detail="版本号格式不正确")
         try:
             expected_version = int(raw_version)
-        except (TypeError, ValueError) as exc:
+        except (TypeError, ValueError, OverflowError) as exc:
             raise HTTPException(status_code=400, detail="版本号格式不正确") from exc
+    clean_patch = {k: v for k, v in clean_patch.items() if k in db.default_settings}
+    if not clean_patch:
+        snapshot, committed_version = await asyncio.to_thread(db.get_settings_with_version)
+        resp_data = dict(snapshot)
+        resp_data["settings_version"] = committed_version
+        return resp_data
     before = await asyncio.to_thread(db.get_settings)
     try:
-        updated = await asyncio.to_thread(db.update_settings, clean_patch, expected_version=expected_version)
+        snapshot, committed_version = await asyncio.to_thread(
+            db.update_settings_with_version, clean_patch, expected_version=expected_version
+        )
     except SettingsVersionConflictError as exc:
         raise HTTPException(status_code=409, detail="配置已被其他管理员修改，请刷新最新配置后合并重试（当前页面的未保存修改已为你保留）") from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    await asyncio.to_thread(_revoke_role_tokens_for_settings_change, before, updated)
+    try:
+        await asyncio.to_thread(_revoke_role_tokens_for_settings_change, before, snapshot)
+    except Exception as exc:
+        _logger.warning("Failed to revoke role tokens after settings update: %s", exc)
     audit_warning = ""
     try:
         await asyncio.to_thread(db.write_audit, {
@@ -1666,11 +1684,10 @@ async def update_settings(
     except Exception as exc:
         _logger.warning("Failed to write update_settings audit: %s", exc)
         audit_warning = "配置已保存，但审计记录写入失败"
+    resp_data = dict(snapshot)
     if audit_warning:
-        updated = dict(updated)
-        updated["_warning"] = audit_warning
-    resp_data = dict(updated)
-    resp_data["settings_version"] = await asyncio.to_thread(db.get_settings_version)
+        resp_data["_warning"] = audit_warning
+    resp_data["settings_version"] = committed_version
     return resp_data
 
 

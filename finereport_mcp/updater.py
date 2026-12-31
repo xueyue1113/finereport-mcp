@@ -26,7 +26,7 @@ try:
 except ImportError:
     _fcntl = None
 
-APP_VERSION = "1.0"
+APP_VERSION = "1.0.1"
 PKG_DIR = Path(__file__).resolve().parent
 APP_ROOT = PKG_DIR.parent
 DATA_DIR = APP_ROOT / "data"
@@ -168,22 +168,43 @@ def _append_history(entry: Dict[str, Any]) -> None:
 
 
 def parse_version(v: str) -> Tuple[int, ...]:
-    nums = re.findall(r"\d+", str(v or ""))
-    if not nums:
-        return (0,)
-    tup = tuple(int(x) for x in nums[:6])
+    s = str(v or "").strip()
+    s = re.sub(r"^[vV]\s*", "", s)
+    m = re.match(r"(\d+(?:\.\d+)*)", s)
+    if not m:
+        return (0, 0, 0, 0)
+    tup = tuple(int(x) for x in m.group(1).split(".")[:6])
     while len(tup) < 4:
         tup = tup + (0,)
     return tup
 
 
+def _version_sort_key(v: str):
+    core = parse_version(v)
+    s = re.sub(r"^[vV]\s*", "", str(v or "").strip())
+    m = re.match(r"(\d+(?:\.\d+)*)", s)
+    rest = s[m.end():] if m else ""
+    pre_part = rest.split("+", 1)[0].strip()
+    if pre_part.startswith("-"):
+        pre_ids = []
+        for part in pre_part[1:].split("."):
+            segs = tuple(
+                (0, int(seg)) if seg.isdigit() else (1, seg)
+                for seg in re.findall(r"\d+|\D+", part)
+                if seg
+            )
+            pre_ids.append(segs)
+        return core, 0, tuple(pre_ids)
+    return core, 1, ()
+
+
 def is_newer_version(candidate: str, current: str) -> bool:
-    a = parse_version(candidate)
-    b = parse_version(current)
-    n = max(len(a), len(b))
-    a = a + (0,) * (n - len(a))
-    b = b + (0,) * (n - len(b))
-    return a > b
+    a = _version_sort_key(candidate)
+    b = _version_sort_key(current)
+    n = max(len(a[0]), len(b[0]))
+    ca = a[0] + (0,) * (n - len(a[0]))
+    cb = b[0] + (0,) * (n - len(b[0]))
+    return (ca, a[1], a[2]) > (cb, b[1], b[2])
 
 
 def _is_loopback_host(host: str) -> bool:
@@ -600,7 +621,16 @@ def _find_master_process() -> Tuple[int, List[str], Dict[str, str], str]:
                 continue
             argv = [x.decode("utf-8", errors="replace") for x in raw_cmd.split(b"\x00") if x]
             joined = " ".join(argv)
-            if "finereport_mcp.cli" not in joined or "serve" not in argv or "multiprocessing" in joined:
+            is_module_cli = "finereport_mcp.cli" in joined
+            is_console_cli = any(
+                os.path.basename(a) in ("finereport-mcp", "finereport-mcp.exe") for a in argv
+            )
+            if (
+                (not is_module_cli and not is_console_cli)
+                or "serve" not in argv
+                or "multiprocessing" in joined
+                or pid == os.getpid()
+            ):
                 continue
             ppid = 0
             for ln in (entry / "status").read_text(encoding="utf-8").splitlines():
@@ -741,18 +771,88 @@ def _restore_from_backup(backup_dir: Path, failed_keep_dir: Path) -> None:
         shutil.copytree(b_static, live_static, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
 
 
-def _parse_port_from_argv(argv: List[str], default: int = 8000) -> int:
-    try:
-        idx = argv.index("--port")
-        return int(argv[idx + 1])
-    except Exception:
-        for i, a in enumerate(argv):
-            if a.startswith("--port="):
-                try:
-                    return int(a.split("=", 1)[1])
-                except Exception:
-                    pass
+def _parse_port_from_argv(argv: List[str], default: int = 8000, env: Optional[Dict[str, str]] = None) -> int:
+    argv = argv or []
+    for i, a in enumerate(argv):
+        if a == "--port" and i + 1 < len(argv):
+            try:
+                p = int(str(argv[i + 1]).strip())
+                if 0 < p < 65536:
+                    return p
+            except (TypeError, ValueError):
+                pass
+        elif isinstance(a, str) and a.startswith("--port="):
+            try:
+                p = int(a.split("=", 1)[1].strip())
+                if 0 < p < 65536:
+                    return p
+            except (TypeError, ValueError):
+                pass
+    if env is not None:
+        try:
+            p = int(str(env.get("PORT", "")).strip())
+            if 0 < p < 65536:
+                return p
+        except (TypeError, ValueError):
+            pass
     return default
+
+
+def _read_master_environ(pid: int, fallback: Optional[Dict[str, str]] = None) -> Dict[str, str]:
+    proc_env: Dict[str, str] = {}
+    try:
+        raw = Path(f"/proc/{pid}/environ").read_bytes()
+        for kv in raw.split(b"\x00"):
+            if b"=" in kv:
+                k, v = kv.split(b"=", 1)
+                proc_env[k.decode("utf-8", errors="replace")] = v.decode("utf-8", errors="replace")
+    except Exception:
+        pass
+    merged = dict(os.environ)
+    merged.update(fallback or {})
+    merged.update(proc_env)
+    return merged
+
+
+def _detect_systemd_unit(pid: int, env: Dict[str, str]) -> str:
+    cgroup_text = ""
+    try:
+        cgroup_text = Path(f"/proc/{pid}/cgroup").read_text(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+    if not env.get("INVOCATION_ID") and "/system.slice/" not in cgroup_text:
+        return ""
+    m = re.search(r"/system\.slice/([^/\s]+\.service)", cgroup_text)
+    return m.group(1) if m else "finereport-mcp.service"
+
+
+def _stop_systemd_unit(unit: str, log_fn) -> bool:
+    try:
+        r = subprocess.run(
+            ["systemctl", "stop", unit],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=40, check=False,
+        )
+        return r.returncode == 0
+    except Exception as exc:
+        log_fn(f"systemctl stop {unit} 异常：{exc}")
+        return False
+
+
+def _start_systemd_unit(unit: str, log_fn) -> int:
+    r = subprocess.run(
+        ["systemctl", "start", unit],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=40, check=False,
+    )
+    if r.returncode != 0:
+        raise RuntimeError(f"systemctl start {unit} 失败（退出码 {r.returncode}）")
+    try:
+        out = subprocess.run(
+            ["systemctl", "show", "-p", "MainPID", "--value", unit],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=10, check=False, text=True,
+        )
+        return int((out.stdout or "").strip() or 0)
+    except Exception:
+        return 0
 
 
 def _execute_job(job_id: str) -> None:
@@ -774,6 +874,11 @@ def _execute_job(job_id: str) -> None:
 
     backup_dir = APP_ROOT / "backups" / f"update_{datetime.now().strftime('%Y%m%d_%H%M%S')}_{job_id[:8]}"
     old_version_content = get_current_version()
+    port = 8000
+    argv: List[str] = []
+    env: Dict[str, str] = {}
+    cwd = str(APP_ROOT)
+    master_unit = ""
 
     try:
         expected_sha = _validate_sha256(raw_expected_sha)
@@ -804,8 +909,10 @@ def _execute_job(job_id: str) -> None:
         master_pid, argv, env, cwd = _find_master_process()
         if not master_pid:
             raise RuntimeError("未找到运行中的网关 master 进程（finereport_mcp.cli serve），为避免误启冲突已中止更新，线上未改动")
-        port = _parse_port_from_argv(argv, 8000)
-        log(f"定位到运行中 master 进程 PID={master_pid}，端口 {port}")
+        master_env = _read_master_environ(master_pid, env)
+        port = _parse_port_from_argv(argv, 8000, env=master_env)
+        master_unit = _detect_systemd_unit(master_pid, env)
+        log(f"定位到运行中 master 进程 PID={master_pid}，端口 {port}" + (f"（systemd: {master_unit}）" if master_unit else ""))
 
         _set_job_fields(job_id, status="running", step="backing_up", progress=35, message="正在全量备份当前代码…")
         backup_dir.mkdir(parents=True, exist_ok=True)
@@ -817,7 +924,10 @@ def _execute_job(job_id: str) -> None:
         _append_job_log(job_id, "准备优雅停止旧服务并原子替换代码…", status="running", step="restarting", progress=55, message="正在重启网关服务…")
         time.sleep(1.0)
         worker_pids = _collect_child_pids(master_pid)
-        _stop_old_master(master_pid, worker_pids, port, lambda m: log(m))
+        if master_unit and _stop_systemd_unit(master_unit, lambda m: log(m)):
+            pass
+        else:
+            _stop_old_master(master_pid, worker_pids, port, lambda m: log(m))
 
         src_root = Path(info["src_root"])
         _replace_dir_atomic(src_root / "finereport_mcp", APP_ROOT / "finereport_mcp", backup_dir / "_unused_pkg")
@@ -837,7 +947,10 @@ def _execute_job(job_id: str) -> None:
         if target_ver_final and target_ver_final != "unknown":
             _write_deployed_version(target_ver_final)
         log("新代码与静态资源已就位，正在启动网关服务…")
-        new_pid = _start_master(argv, env, cwd, port)
+        if master_unit:
+            new_pid = _start_systemd_unit(master_unit, log) or master_pid
+        else:
+            new_pid = _start_master(argv, env, cwd, port)
         _set_job_fields(job_id, status="running", step="health_check", progress=80, message="服务启动中，正在做健康检查…")
         log(f"已拉起新 master 进程 PID={new_pid}，等待健康检查通过…")
 
@@ -857,14 +970,21 @@ def _execute_job(job_id: str) -> None:
             try:
                 _set_job_fields(job_id, status="rolling_back", step="rolling_back", message="正在自动回滚到旧版本…")
                 master_now, argv2, env2, cwd2 = _find_master_process()
-                port2 = _parse_port_from_argv(argv2, 8000) if master_now else 8000
+                env2_m = _read_master_environ(master_now, env2) if master_now else env
+                port2 = _parse_port_from_argv(argv2, port, env=env2_m) if master_now else port
                 wp2 = _collect_child_pids(master_now) if master_now else []
-                if master_now:
+                unit2 = (_detect_systemd_unit(master_now, env2) if master_now else "") or master_unit
+                if unit2:
+                    _stop_systemd_unit(unit2, lambda m: log(m))
+                elif master_now:
                     _stop_old_master(master_now, wp2, port2, lambda m: log(m))
                 _restore_from_backup(backup_dir, backup_dir / "_failed_new")
                 _write_deployed_version(old_version_content)
-                _start_master(argv2 if master_now else argv, env2 if master_now else env, cwd2 if master_now else cwd, port2)
-                ok_rb = _wait_health(port2 if master_now else 8000, 35.0)
+                if unit2:
+                    _start_systemd_unit(unit2, log)
+                else:
+                    _start_master(argv2 if master_now else argv, env2 if master_now else env, cwd2 if master_now else cwd, port2)
+                ok_rb = _wait_health(port2, 35.0)
                 if ok_rb:
                     _set_job_fields(job_id, status="rolled_back", step="done", progress=100, message=f"更新未完成，已自动回滚并恢复到版本 {old_version_content}（服务正常）。原因：{err_msg}", finished_at=_now_str())
                     _append_history({"time": _now_str(), "from_version": from_ver, "to_version": target_ver, "mode": "在线更新" if mode == "online" else "离线包更新", "result": "已回滚", "detail": err_msg[:160]})

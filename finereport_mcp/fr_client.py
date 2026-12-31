@@ -378,6 +378,43 @@ def _parse_xls_with_xlrd(data: bytes, fallback_name: str) -> List[Dict[str, Any]
 
 
 _EXCEL_PARSE_SEM = threading.BoundedSemaphore(8)
+_XLSX_UNCOMPRESSED_BUDGET_RATIO = 8
+
+
+def _excel_xml_uncompressed_bytes(zf: zipfile.ZipFile, budget_bytes: int) -> int:
+    """统计 xlsx 的 worksheets/sharedStrings 解压后字节数（zip-of-xlsx 递归内部 xlsx 并共享同一预算），超限即提前返回。"""
+    total = 0
+    names = set(zf.namelist())
+    is_workbook = "xl/workbook.xml" in names or any(n.startswith("xl/worksheets/") for n in names)
+    if is_workbook:
+        for info in zf.infolist():
+            n = info.filename
+            if (n.startswith("xl/worksheets/") and n.endswith(".xml")) or n == "xl/sharedStrings.xml":
+                total += int(info.file_size or 0)
+                if total > budget_bytes:
+                    return total
+        return total
+    for info in zf.infolist():
+        fn = info.filename
+        if not fn.lower().endswith(".xlsx") or fn.startswith("__MACOSX/"):
+            continue
+        if int(info.file_size or 0) > budget_bytes:
+            total += int(info.file_size or 0)
+            return total
+        data = zf.read(info)
+        try:
+            with zipfile.ZipFile(io.BytesIO(data), "r") as sub_zf:
+                for sinfo in sub_zf.infolist():
+                    sn = sinfo.filename
+                    if (sn.startswith("xl/worksheets/") and sn.endswith(".xml")) or sn == "xl/sharedStrings.xml":
+                        total += int(sinfo.file_size or 0)
+        except zipfile.BadZipFile:
+            continue
+        finally:
+            del data
+        if total > budget_bytes:
+            return total
+    return total
 
 
 async def _run_excel_parse_thread(raw: bytes, fallback_name: str) -> Tuple[List[Dict[str, Any]], bool]:
@@ -390,7 +427,9 @@ async def _run_excel_parse_thread(raw: bytes, fallback_name: str) -> Tuple[List[
     return await asyncio.to_thread(_job)
 
 
-def _parse_excel_payload_datasets(raw: bytes, fallback_name: str) -> Tuple[List[Dict[str, Any]], bool]:
+def _parse_excel_payload_datasets(
+    raw: bytes, fallback_name: str, max_parse_mb: int = 20
+) -> Tuple[List[Dict[str, Any]], bool]:
     """解析帆软原生导出字节：普通 xlsx / zip 内嵌多个 xlsx|xls / 图片型 xlsx。返回 (datasets, image_heavy)。"""
     import zipfile
     import io as _io
@@ -399,6 +438,17 @@ def _parse_excel_payload_datasets(raw: bytes, fallback_name: str) -> Tuple[List[
         names = zf.namelist()
     except Exception as ze:
         raise FRClientError(f"导出 ZIP 文件损坏无法解析: {ze}")
+    budget_bytes = max(1, int(max_parse_mb or 20)) * 1024 * 1024 * _XLSX_UNCOMPRESSED_BUDGET_RATIO
+    try:
+        uncomp_xml_bytes = _excel_xml_uncompressed_bytes(zf, budget_bytes)
+    except Exception as ze:
+        zf.close()
+        raise FRClientError(f"导出 ZIP 解压检查失败: {ze}")
+    if uncomp_xml_bytes > budget_bytes:
+        zf.close()
+        raise FRClientError(
+            f"导出 Excel 解压后表格 XML 体积 {uncomp_xml_bytes / 1048576:.1f}MB 超过解析预算 {budget_bytes / 1048576:.0f}MB，已拒绝解析"
+        )
     if "xl/workbook.xml" in names or any(n.startswith("xl/worksheets/") for n in names):
         datasets, _title = parse_excel_datasets(raw, fallback_name=fallback_name, compute_profiles=False)
         media_n = sum(1 for n in names if n.startswith("xl/media/") and not n.endswith("/"))
@@ -1534,6 +1584,24 @@ async def query_report_live(
                     await _close_cpt_session_quiet(stream_client, base, sid, fr_auth_token)
 
         assert raw is not None
+        xml_budget_bytes = max_bytes * _XLSX_UNCOMPRESSED_BUDGET_RATIO
+        try:
+            with zipfile.ZipFile(io.BytesIO(raw), "r") as zf_chk:
+                uncomp_xml_bytes = _excel_xml_uncompressed_bytes(zf_chk, xml_budget_bytes)
+        except zipfile.BadZipFile:
+            uncomp_xml_bytes = 0
+        if uncomp_xml_bytes > xml_budget_bytes:
+            return {
+                "oversized": True,
+                "raw_size_mb": round(uncomp_xml_bytes / (1024 * 1024), 2),
+                "datasets": [],
+                "rows": [],
+                "report_title": report_entry["name"],
+                "source": "LIVE_FR_11.5_OVERSIZED",
+                "query_mode": "excel_export",
+                "preview_url": f"{base}/view/report?viewlet={urllib.parse.quote(path)}",
+                "parameters": clean_params,
+            }
         datasets, img_heavy = await _run_excel_parse_thread(raw, report_entry.get("name") or "sheet1")
         report_title = report_entry.get("name") or "sheet1"
         first_rows = datasets[0]["rows"] if datasets else []

@@ -374,6 +374,7 @@ def _mask_one_sheet_xml(
     sst_len = len(sst)
     rows_info = []
     row_rules_by_num: Dict[int, Dict[str, Dict[str, Any]]] = {}
+    header_candidates: List[Tuple[int, Dict[str, Dict[str, Any]]]] = []
     best_header = None
     best_cols: Dict[str, Dict[str, Any]] = {}
     seq = 0
@@ -398,10 +399,9 @@ def _mask_one_sheet_xml(
         rows_info.append((rnum, cells))
         if col_rules_here and rnum <= 15:
             row_rules_by_num[rnum] = col_rules_here
-        if rnum <= 80 and len(col_rules_here) > len(best_cols):
-            best_header = rnum
-            best_cols = col_rules_here
-    if best_header is None or not best_cols:
+        if rnum <= 80 and col_rules_here:
+            header_candidates.append((rnum, col_rules_here))
+    if not header_candidates:
         kept_all = {
             sst_idx
             for _rnum, cells in rows_info
@@ -409,12 +409,18 @@ def _mask_one_sheet_xml(
             if sst_idx is not None
         }
         return xml_bytes, 0, {}, kept_all
+    max_matches = max(len(cols) for _rn, cols in header_candidates)
+    min_matches = max(1, (max_matches + 1) // 2)
+    plausible = [(rn, cols) for rn, cols in header_candidates if len(cols) >= min_matches]
+    chosen_pool = plausible if plausible else header_candidates
+    best_header = min(rn for rn, _cols in chosen_pool)
+    best_cols = dict(dict(chosen_pool).get(best_header, {}))
     header_start = best_header
     header_end = best_header
     if best_header <= 15:
         while header_start > 1 and (best_header - (header_start - 1)) <= 2 and (header_start - 1) in row_rules_by_num:
             header_start -= 1
-        while (header_end + 1) <= 15 and ((header_end + 1) - header_start) <= 2 and (header_end + 1) in row_rules_by_num:
+        while (header_end + 1) <= 15 and (header_end + 1) - header_start < 2 and (header_end + 1) in row_rules_by_num:
             header_end += 1
         merged_cols: Dict[str, Dict[str, Any]] = {}
         for rn in range(header_start, header_end + 1):
@@ -432,12 +438,16 @@ def _mask_one_sheet_xml(
             continue
         for col, txt, c, sst_idx in cells:
             rule = best_cols.get(col)
-            if not rule or txt == "":
-                if sst_idx is not None:
-                    kept_sst_indices.add(sst_idx)
-                continue
-            new_txt = str(apply_rule_to_value(txt, rule))
-            if new_txt == txt:
+            new_txt: Optional[str] = None
+            if rule and txt != "":
+                cand_txt = str(apply_rule_to_value(txt, rule))
+                if cand_txt != txt:
+                    new_txt = cand_txt
+            elif not rule and txt and not txt.isdigit():
+                cand_inline = _mask_inline_patterns(txt)
+                if isinstance(cand_inline, str) and cand_inline != txt:
+                    new_txt = cand_inline
+            if new_txt is None:
                 if sst_idx is not None:
                     kept_sst_indices.add(sst_idx)
                 continue
@@ -472,8 +482,10 @@ def transform_xlsx_bytes(
     norm_rules = normalize_mask_rules(rules if rules is not None else DEFAULT_MASK_RULES) if mask_enabled else []
     do_mask = bool(mask_enabled and norm_rules)
     do_wm = bool(watermark_text and watermark_sheet_fn is not None)
-    if not data or (not do_mask and not do_wm) or not data.startswith(b"PK\x03\x04"):
+    if not data or (not do_mask and not do_wm):
         return data, 0
+    if not data.startswith(b"PK\x03\x04"):
+        raise ValueError("导出内容不是有效的 XLSX/ZIP（可能为旧版 OLE2 .xls 或异常响应），已按 Fail-Closed 阻断")
     if not zipfile.is_zipfile(io.BytesIO(data)):
         return data, 0
     with zipfile.ZipFile(io.BytesIO(data), "r") as zin:
@@ -620,12 +632,30 @@ def _csv_row_line(row: List[str]) -> str:
     return s.getvalue()[:-1]
 
 
+def decode_csv_text_strict(data: bytes) -> str:
+    """严格解码整段 CSV 文本：UTF-8(含BOM) → 失败回退 GB18030，或按 UTF-16 BOM 解码；绝不使用 errors='replace'。"""
+    if not data:
+        return ""
+    if data.startswith(b"\xff\xfe") or data.startswith(b"\xfe\xff"):
+        try:
+            return data.decode("utf-16", errors="strict")
+        except UnicodeDecodeError as exc:
+            raise RuntimeError("CSV UTF-16 文本解码失败，已按 Fail-Closed 终止导出") from exc
+    try:
+        return data.decode("utf-8-sig", errors="strict")
+    except UnicodeDecodeError:
+        try:
+            return data.decode("gb18030", errors="strict")
+        except UnicodeDecodeError as exc:
+            raise RuntimeError("CSV 编码无法识别（非 UTF-8/GB18030），已按 Fail-Closed 终止导出") from exc
+
+
 async def mask_csv_chunks_stream(
     chunks: AsyncIterator[bytes],
     rules: Optional[List[Dict[str, Any]]] = None,
     enabled: bool = True,
 ) -> AsyncIterator[bytes]:
-    """流式 CSV 字段脱敏（字节缓冲按行切分、引号配对处理内嵌换行）；未命中敏感列时原字节透传。"""
+    """流式 CSV 字段脱敏（字节缓冲按行切分、引号配对处理内嵌换行）；未命中敏感列时原字节透传；解码/NUL异常 Fail-Closed。"""
     norm_rules = normalize_mask_rules(rules if rules is not None else DEFAULT_MASK_RULES)
     if not enabled or not norm_rules:
         async for c in chunks:
@@ -633,6 +663,7 @@ async def mask_csv_chunks_stream(
         return
     col_map: Optional[Dict[int, Dict[str, Any]]] = None
     passthrough = False
+    charset: Optional[str] = None
     buf = bytearray()
     bom_bytes = b""
     started = False
@@ -640,15 +671,29 @@ async def mask_csv_chunks_stream(
     scan_pos = 0
 
     def _emit_line(seg: bytes, eol: bytes) -> bytes:
-        nonlocal col_map, passthrough
+        nonlocal col_map, passthrough, charset
         if col_map is None:
             if b"\x00" in seg:
-                passthrough = True
-                return seg + eol
+                raise RuntimeError("CSV 表头含 NUL/二进制字节，已按 Fail-Closed 终止导出，拒绝下发未脱敏原文")
+            hdr_txt = ""
+            if charset is None:
+                try:
+                    hdr_txt = seg.decode("utf-8", errors="strict")
+                    charset = "utf-8"
+                except UnicodeDecodeError:
+                    try:
+                        hdr_txt = seg.decode("gb18030", errors="strict")
+                        charset = "gb18030"
+                    except UnicodeDecodeError as exc:
+                        raise RuntimeError("CSV 表头编码无法识别（非 UTF-8/GB18030），已按 Fail-Closed 终止导出") from exc
+            else:
+                hdr_txt = seg.decode(charset, errors="strict")
             try:
-                hdr = next(csv.reader(io.StringIO(seg.decode("utf-8-sig", errors="replace"), newline="")))
+                hdr = next(csv.reader(io.StringIO(hdr_txt, newline="")))
             except Exception as exc:
                 raise RuntimeError("CSV 表头解析失败，已按 Fail-Closed 终止导出，拒绝下发未脱敏原文") from exc
+            if hdr:
+                hdr[0] = hdr[0].lstrip("\ufeff")
             col_map = {}
             for idx, nm in enumerate(hdr):
                 rule = match_rule_for_field(nm, norm_rules)
@@ -656,14 +701,24 @@ async def mask_csv_chunks_stream(
                     col_map[idx] = rule
             if not col_map:
                 passthrough = True
+                if charset == "gb18030":
+                    return hdr_txt.encode("utf-8") + eol
                 return seg + eol
             return _csv_row_line(hdr).encode("utf-8") + eol
         if passthrough:
+            if charset == "gb18030":
+                try:
+                    return seg.decode("gb18030", errors="strict").encode("utf-8") + eol
+                except UnicodeDecodeError as exc:
+                    raise RuntimeError("CSV 数据行编码异常，已按 Fail-Closed 终止导出") from exc
             return seg + eol
+        if b"\x00" in seg:
+            raise RuntimeError("CSV 数据行含非法 NUL 字节，已按 Fail-Closed 终止导出，拒绝下发未脱敏原文")
         try:
-            row = next(csv.reader(io.StringIO(seg.decode("utf-8", errors="replace"), newline="")))
+            row_txt = seg.decode(charset or "utf-8", errors="strict")
+            row = next(csv.reader(io.StringIO(row_txt, newline="")))
         except Exception as exc:
-            raise RuntimeError("CSV 数据行解析失败，已按 Fail-Closed 终止导出，拒绝下发未脱敏原文") from exc
+            raise RuntimeError("CSV 数据行解码/解析失败，已按 Fail-Closed 终止导出，拒绝下发未脱敏原文") from exc
         nr = list(row)
         for idx, rule in col_map.items():
             if idx < len(nr) and nr[idx] != "":
@@ -744,15 +799,35 @@ async def mask_csv_chunks_stream(
         return out
 
     bom_checked = False
+    utf16_mode = False
+    zip_passthrough = False
     try:
         csv.field_size_limit(_CSV_MAX_RECORD_BUFFER)
     except OverflowError:
         pass
     async for chunk in chunks:
+        if zip_passthrough:
+            if chunk:
+                yield chunk
+            continue
         if not chunk:
             continue
         buf.extend(chunk)
+        if not bom_checked and len(buf) >= 4 and bytes(buf[:4]) == b"PK\x03\x04":
+            bom_checked = True
+            zip_passthrough = True
+            out_raw = bytes(buf)
+            buf.clear()
+            yield out_raw
+            continue
+        if utf16_mode:
+            if len(buf) > _CSV_MAX_RECORD_BUFFER * 4:
+                raise RuntimeError("CSV 内容超过缓冲上限，已按 Fail-Closed 终止导出")
+            continue
         if not bom_checked:
+            if len(buf) >= 2 and (bytes(buf[:2]) == b"\xff\xfe" or bytes(buf[:2]) == b"\xfe\xff"):
+                utf16_mode = True
+                continue
             if len(buf) < 3:
                 continue
             if bytes(buf[:3]) == b"\xef\xbb\xbf":
@@ -764,6 +839,20 @@ async def mask_csv_chunks_stream(
                 yield b_out
         if len(buf) > _CSV_MAX_RECORD_BUFFER:
             raise RuntimeError("CSV 单条记录超过 16MB 流式缓冲上限，已按 Fail-Closed 终止导出，拒绝下发未脱敏原文")
+    if zip_passthrough:
+        if buf:
+            yield bytes(buf)
+        return
+    if utf16_mode:
+        try:
+            u16_text = bytes(buf).decode("utf-16", errors="strict")
+        except Exception as exc:
+            raise RuntimeError("CSV UTF-16 解码失败，已按 Fail-Closed 终止导出") from exc
+        m_txt, _m_cnt = mask_csv_text(u16_text, norm_rules)
+        out_b = (b"\xef\xbb\xbf" + m_txt.encode("utf-8")) if m_txt else b""
+        if out_b:
+            yield out_b
+        return
     if not bom_checked and bytes(buf[:3]) == b"\xef\xbb\xbf":
         bom_bytes = b"\xef\xbb\xbf"
         del buf[:3]

@@ -342,6 +342,13 @@ def _cmd_probe_admin(args: argparse.Namespace) -> None:
     )
 
 
+def _default_workers() -> int:
+    try:
+        return max(1, int(os.environ.get("FR_MCP_WORKERS", "1") or "1"))
+    except (TypeError, ValueError):
+        return 1
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(
         prog="finereport-mcp",
@@ -353,7 +360,7 @@ def main() -> None:
     p_serve.add_argument("--host", default=config.HOST, help="Bind host (default from env/0.0.0.0)")
     p_serve.add_argument("--port", type=int, default=config.PORT, help="Bind port (default from env/8000)")
     p_serve.add_argument("--reload", action="store_true", help="Enable uvicorn auto-reload")
-    p_serve.add_argument("--workers", type=int, default=max(1, int(os.environ.get("FR_MCP_WORKERS", "1") or "1")),
+    p_serve.add_argument("--workers", type=int, default=_default_workers(),
                          help="Uvicorn worker 进程数（默认 1，多核生产可设 2；自动分摊限流/并发阈值并启用跨进程缓存失效）")
     p_serve.set_defaults(func=_cmd_serve)
 

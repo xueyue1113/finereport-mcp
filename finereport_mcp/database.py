@@ -6,6 +6,7 @@ import math
 import os
 import re
 import sqlite3
+import string
 import threading
 import time
 import uuid
@@ -96,9 +97,45 @@ def _validate_settings_patch(patch: Dict[str, Any]) -> Dict[str, Any]:
                 raise ValueError(f"配置项 {k} 必须为整数，当前值: {v}")
             clean[k] = fv if allow_float else int(fv)
         elif k == "alert_work_hours":
-            if not isinstance(v, (list, tuple)) or len(v) != 2 or any(isinstance(x, bool) or not isinstance(x, (int, float)) or not 0 <= x <= 24 for x in v):
-                raise ValueError("alert_work_hours 必须是 [0~24, 0~24] 两个整数小时")
-            clean[k] = [int(v[0]), int(v[1])]
+            if (
+                not isinstance(v, list)
+                or len(v) != 2
+                or any(isinstance(x, bool) or not isinstance(x, (int, float)) or not math.isfinite(float(x)) for x in v)
+                or any(not float(x).is_integer() for x in v)
+            ):
+                raise ValueError("alert_work_hours 必须是包含 2 个整数小时的数组 [开始小时, 结束小时]")
+            work_lo, work_hi = int(v[0]), int(v[1])
+            if not (0 <= work_lo < work_hi <= 24):
+                raise ValueError(f"alert_work_hours 必须满足 0 <= 开始小时 < 结束小时 <= 24，当前值: {v!r}")
+            clean[k] = [work_lo, work_hi]
+        elif k in ("admin_users", "auditor_users"):
+            if not isinstance(v, list):
+                raise ValueError(f"{k} 必须是用户名字符串数组，当前类型: {type(v).__name__}")
+            users_norm: List[str] = []
+            for item in v:
+                if not isinstance(item, str):
+                    raise ValueError(f"{k} 数组元素必须是字符串，当前值: {item!r}")
+                s_item = item.strip()
+                if s_item and s_item not in users_norm:
+                    users_norm.append(s_item)
+            clean[k] = users_norm
+        elif k == "visible_watermark_template":
+            if not isinstance(v, str):
+                raise ValueError(f"visible_watermark_template 必须是字符串，当前类型: {type(v).__name__}")
+            if len(v) > 500:
+                raise ValueError(f"visible_watermark_template 长度不能超过 500 字符（当前 {len(v)} 字符）")
+            try:
+                tpl_fields = list(string.Formatter().parse(v))
+            except ValueError as exc:
+                raise ValueError("visible_watermark_template 大括号不配对，模板格式不正确") from exc
+            allowed_fields = {"user_name", "user_id", "time", "client_ip"}
+            for _lit, field_name, format_spec, conversion in tpl_fields:
+                if field_name is not None:
+                    if field_name not in allowed_fields:
+                        raise ValueError(f"visible_watermark_template 不支持的占位符 {{{field_name}}}，仅支持 {{user_name}}、{{user_id}}、{{time}}、{{client_ip}}")
+                    if conversion is not None or format_spec:
+                        raise ValueError(f"visible_watermark_template 占位符 {{{field_name}}} 不支持转换符或格式说明")
+            clean[k] = v
         elif k == "oauth_allowed_redirect_origins":
             if not isinstance(v, list) or len(v) > 50:
                 raise ValueError("oauth_allowed_redirect_origins 必须是不超过 50 项的来源字符串数组")
@@ -128,7 +165,7 @@ _DEFAULT_SERVER_CACHE: Dict[str, Tuple[float, Optional[Dict[str, Any]]]] = {}
 _SESSION_INFO_CACHE: Dict[Tuple[str, str, str], Tuple[float, Optional[Dict[str, Any]]]] = {}
 
 
-_lock = threading.Lock()
+_lock = threading.RLock()
 
 
 _AUDIT_INSERT_SQL = """
@@ -996,13 +1033,16 @@ class GatewayDB:
 
             pass
 
-    def _sync_epoch_cache(self, domain: str) -> None:
-        key = (self.db_path, domain)
+    def _epoch_signature(self, domain: str) -> Tuple[int, int]:
         try:
             st = os.stat(self._epoch_file_path(domain))
-            sig = (st.st_mtime_ns, st.st_ino)
+            return (st.st_mtime_ns, st.st_ino)
         except OSError:
-            sig = (0, 0)
+            return (0, 0)
+
+    def _sync_epoch_cache(self, domain: str) -> None:
+        key = (self.db_path, domain)
+        sig = self._epoch_signature(domain)
         prev = _EPOCH_STATE.get(key)
         if prev is None:
             _EPOCH_STATE[key] = sig
@@ -1079,6 +1119,9 @@ class GatewayDB:
         now = _now_str()
 
         with _lock, self._conn() as conn:
+            if conn.in_transaction:
+                conn.commit()
+            conn.execute("BEGIN IMMEDIATE")
             existing = conn.execute("SELECT * FROM fr_servers WHERE id = ?", (server_id,)).fetchone()
             if existing:
                 if data.get("clear_open_secret"):
@@ -1162,15 +1205,20 @@ class GatewayDB:
                     conn.execute("UPDATE fr_servers SET is_default = 0")
                     conn.execute("UPDATE fr_servers SET is_default = 1 WHERE id = ?", (first_enabled["id"],))
 
-        self._invalidate_server_cache()
+        with _lock:
+            self._invalidate_server_cache()
         res = self.get_server(server_id, decrypt_secret=False)
         assert res is not None
         return res
 
     def delete_server(self, server_id: str) -> bool:
         with _lock, self._conn() as conn:
+            if conn.in_transaction:
+                conn.commit()
+            conn.execute("BEGIN IMMEDIATE")
             target = conn.execute("SELECT * FROM fr_servers WHERE id = ?", (server_id,)).fetchone()
             if not target:
+                conn.commit()
                 return False
             if target["enabled"]:
                 remaining_enabled = conn.execute(
@@ -1186,17 +1234,11 @@ class GatewayDB:
                 ).fetchone()
                 if nxt:
                     conn.execute("UPDATE fr_servers SET is_default = 1 WHERE id = ?", (nxt["id"],))
-        self._invalidate_server_cache()
+        with _lock:
+            self._invalidate_server_cache()
         return True
 
-    def get_settings(self) -> Dict[str, Any]:
-        self._sync_epoch_cache("settings")
-        now = time.time()
-        hit = _SETTINGS_CACHE.get(self.db_path)
-        if hit and now - hit[0] < _SETTINGS_CACHE_TTL:
-            return _copy_settings_fast(hit[1])
-        with self._conn() as conn:
-            rows = conn.execute("SELECT key, value FROM system_settings").fetchall()
+    def _settings_dict_from_rows(self, rows: Any) -> Dict[str, Any]:
         res = dict(self.default_settings)
         for r in rows:
             if r["key"] == "_settings_version":
@@ -1204,10 +1246,36 @@ class GatewayDB:
             try:
                 res[r["key"]] = json.loads(r["value"])
             except Exception:
-
                 continue
-        _SETTINGS_CACHE[self.db_path] = (now, _copy_settings_fast(res))
-        return _copy_settings_fast(res)
+        return res
+
+    @staticmethod
+    def _version_from_settings_rows(rows: Any) -> int:
+        for r in rows:
+            if r["key"] == "_settings_version":
+                try:
+                    return int(json.loads(r["value"]))
+                except Exception:
+                    try:
+                        return int(r["value"])
+                    except Exception:
+                        return 0
+        return 0
+
+    def get_settings(self) -> Dict[str, Any]:
+        with _lock:
+            self._sync_epoch_cache("settings")
+            now = time.time()
+            hit = _SETTINGS_CACHE.get(self.db_path)
+            if hit and now - hit[0] < _SETTINGS_CACHE_TTL:
+                return _copy_settings_fast(hit[1])
+            sig_before = self._epoch_signature("settings")
+            with self._conn() as conn:
+                rows = conn.execute("SELECT key, value FROM system_settings").fetchall()
+            res = self._settings_dict_from_rows(rows)
+            if self._epoch_signature("settings") == sig_before:
+                _SETTINGS_CACHE[self.db_path] = (now, _copy_settings_fast(res))
+            return _copy_settings_fast(res)
 
     def get_shared_cache_blob(self, key_hex: str, now_ts: float) -> Optional[Tuple[float, bytes]]:
         with self._conn() as conn:
@@ -1253,44 +1321,67 @@ class GatewayDB:
             except Exception:
                 return 0
 
-    def update_settings(self, patch: Dict[str, Any], expected_version: Optional[int] = None) -> Dict[str, Any]:
-        clean_patch = _validate_settings_patch(patch)
-        with _lock, self._conn() as conn:
+    def get_settings_with_version(self) -> Tuple[dict, int]:
+        """Read settings and _settings_version from a single consistent read snapshot."""
+        with self._conn() as conn:
             if conn.in_transaction:
                 conn.commit()
-            conn.execute("BEGIN IMMEDIATE")
-            row = conn.execute(
-                "SELECT value FROM system_settings WHERE key = '_settings_version'"
-            ).fetchone()
-            cur_ver = 0
-            if row:
-                try:
-                    cur_ver = int(json.loads(row["value"]))
-                except Exception:
+            conn.execute("BEGIN")
+            try:
+                rows = conn.execute("SELECT key, value FROM system_settings").fetchall()
+                conn.commit()
+            except BaseException:
+                conn.rollback()
+                raise
+        return self._settings_dict_from_rows(rows), self._version_from_settings_rows(rows)
+
+    def update_settings_with_version(self, clean_patch: Dict[str, Any], expected_version: Optional[int] = None) -> Tuple[dict, int]:
+        """Validate and apply a settings patch atomically; return (settings_snapshot, committed_version)."""
+        clean = _validate_settings_patch(clean_patch)
+        with _lock:
+            with self._conn() as conn:
+                if conn.in_transaction:
+                    conn.commit()
+                conn.execute("BEGIN IMMEDIATE")
+                row = conn.execute(
+                    "SELECT value FROM system_settings WHERE key = '_settings_version'"
+                ).fetchone()
+                cur_ver = 0
+                if row:
                     try:
-                        cur_ver = int(row["value"])
+                        cur_ver = int(json.loads(row["value"]))
                     except Exception:
-                        cur_ver = 0
-            if expected_version is not None and int(expected_version) != cur_ver:
-                raise SettingsVersionConflictError(
-                    f"settings version conflict: expected {expected_version}, current {cur_ver}"
-                )
-            for k, v in clean_patch.items():
-                if k in self.default_settings:
-                    conn.execute(
-                        "INSERT OR REPLACE INTO system_settings(key, value) VALUES (?, ?)",
-                        (k, json.dumps(v, ensure_ascii=False)),
+                        try:
+                            cur_ver = int(row["value"])
+                        except Exception:
+                            cur_ver = 0
+                if expected_version is not None and int(expected_version) != cur_ver:
+                    raise SettingsVersionConflictError(
+                        f"settings version conflict: expected {expected_version}, current {cur_ver}"
                     )
-            conn.execute(
-                "DELETE FROM system_settings WHERE key IN ('auto_mask_enabled', 'export_mask_enabled', 'mask_rules_for_ai', 'custom_mask_keywords')"
-            )
-            conn.execute(
-                "INSERT OR REPLACE INTO system_settings(key, value) VALUES ('_settings_version', ?)",
-                (json.dumps(cur_ver + 1),),
-            )
-        _SETTINGS_CACHE.pop(self.db_path, None)
-        self._bump_cache_epoch("settings")
-        return self.get_settings()
+                for k, v in clean.items():
+                    if k in self.default_settings:
+                        conn.execute(
+                            "INSERT OR REPLACE INTO system_settings(key, value) VALUES (?, ?)",
+                            (k, json.dumps(v, ensure_ascii=False)),
+                        )
+                conn.execute(
+                    "DELETE FROM system_settings WHERE key IN ('auto_mask_enabled', 'export_mask_enabled', 'mask_rules_for_ai', 'custom_mask_keywords')"
+                )
+                conn.execute(
+                    "INSERT OR REPLACE INTO system_settings(key, value) VALUES ('_settings_version', ?)",
+                    (json.dumps(cur_ver + 1),),
+                )
+                rows = conn.execute("SELECT key, value FROM system_settings").fetchall()
+                snapshot = self._settings_dict_from_rows(rows)
+                committed_ver = self._version_from_settings_rows(rows)
+            _SETTINGS_CACHE.pop(self.db_path, None)
+            self._bump_cache_epoch("settings")
+            return snapshot, committed_ver
+
+    def update_settings(self, clean_patch: Dict[str, Any], expected_version: Optional[int] = None) -> Dict[str, Any]:
+        snapshot, _ = self.update_settings_with_version(clean_patch, expected_version=expected_version)
+        return snapshot
 
     def cleanup_old_audit_logs(
         self,
@@ -1388,7 +1479,7 @@ class GatewayDB:
                     expires_at,
                 ),
             )
-        self._invalidate_token_cache(t_hash)
+            self._invalidate_token_cache(t_hash)
         if fr_auth_token:
             self.clear_token_reauth_required(t_hash)
         return {
@@ -1406,83 +1497,90 @@ class GatewayDB:
     def get_token_by_hash(self, t_hash: str) -> Optional[Dict[str, Any]]:
         if not t_hash:
             return None
-        self._sync_epoch_cache("token")
-        key = (self.db_path, t_hash)
-        now = time.time()
-        hit = _TOKEN_INFO_CACHE.get(key)
-        if hit and now - hit[0] < _DB_CACHE_TTL:
-            cached_val = hit[1]
-            if cached_val is not None and not cached_val.get("revoked") and cached_val.get("expires_at"):
-                try:
-                    exp_epoch = datetime.strptime(str(cached_val["expires_at"]), "%Y-%m-%d %H:%M:%S").timestamp()
-                    if now >= exp_epoch:
-                        _TOKEN_INFO_CACHE.pop(key, None)
-                        hit = None
-                except ValueError:
-                    pass
-            if hit:
-                return _copy_token_fast(cached_val) if cached_val is not None else None
-        with self._conn() as conn:
-            row = conn.execute(
-                "SELECT * FROM mcp_tokens WHERE token_hash = ?",
-                (t_hash,),
-            ).fetchone()
-        d = None
-        if row:
-            d = dict(row)
-            d["roles"] = json.loads(d.get("roles") or "[]")
-            d["is_admin"] = bool(d.get("is_admin", 0))
-            d["revoked"] = bool(d.get("revoked", 0))
-            enc = d.pop("fr_auth_token_enc", "") or ""
-            d["fr_auth_token"] = self.cipher.decrypt_secret(enc) if enc else ""
+        with _lock:
+            self._sync_epoch_cache("token")
+            key = (self.db_path, t_hash)
+            now = time.time()
+            hit = _TOKEN_INFO_CACHE.get(key)
+            if hit and now - hit[0] < _DB_CACHE_TTL:
+                cached_val = hit[1]
+                if cached_val is not None and not cached_val.get("revoked") and cached_val.get("expires_at"):
+                    try:
+                        exp_epoch = datetime.strptime(str(cached_val["expires_at"]), "%Y-%m-%d %H:%M:%S").timestamp()
+                        if now >= exp_epoch:
+                            _TOKEN_INFO_CACHE.pop(key, None)
+                            hit = None
+                    except ValueError:
+                        pass
+                if hit:
+                    return _copy_token_fast(cached_val) if cached_val is not None else None
+            sig_before = self._epoch_signature("token")
+            with self._conn() as conn:
+                row = conn.execute(
+                    "SELECT * FROM mcp_tokens WHERE token_hash = ?",
+                    (t_hash,),
+                ).fetchone()
+            d = None
+            if row:
+                d = dict(row)
+                d["roles"] = json.loads(d.get("roles") or "[]")
+                d["is_admin"] = bool(d.get("is_admin", 0))
+                d["revoked"] = bool(d.get("revoked", 0))
+                enc = d.pop("fr_auth_token_enc", "") or ""
+                d["fr_auth_token"] = self.cipher.decrypt_secret(enc) if enc else ""
 
-        removed = 0
-        for k, (ts, _) in list(_TOKEN_INFO_CACHE.items()):
-            if now - ts >= _DB_CACHE_TTL:
-                _TOKEN_INFO_CACHE.pop(k, None)
-                removed += 1
-                if removed >= 300:
-                    break
-        if len(_TOKEN_INFO_CACHE) > 5000:
-            oldest_keys = sorted(_TOKEN_INFO_CACHE.keys(), key=lambda kk: _TOKEN_INFO_CACHE[kk][0])[:1250]
-            for k in oldest_keys:
-                _TOKEN_INFO_CACHE.pop(k, None)
-        _TOKEN_INFO_CACHE[key] = (now, _copy_token_fast(d) if d is not None else None)
-        return _copy_token_fast(d) if d is not None else None
+            if self._epoch_signature("token") != sig_before:
+                return _copy_token_fast(d) if d is not None else None
+
+            removed = 0
+            for k, (ts, _) in list(_TOKEN_INFO_CACHE.items()):
+                if now - ts >= _DB_CACHE_TTL:
+                    _TOKEN_INFO_CACHE.pop(k, None)
+                    removed += 1
+                    if removed >= 300:
+                        break
+            if len(_TOKEN_INFO_CACHE) > 5000:
+                oldest_keys = sorted(_TOKEN_INFO_CACHE.keys(), key=lambda kk: _TOKEN_INFO_CACHE[kk][0])[:1250]
+                for k in oldest_keys:
+                    _TOKEN_INFO_CACHE.pop(k, None)
+            _TOKEN_INFO_CACHE[key] = (now, _copy_token_fast(d) if d is not None else None)
+            return _copy_token_fast(d) if d is not None else None
 
     def get_token_cached_fast(self, raw_token: str) -> Tuple[bool, Optional[Dict[str, Any]]]:
         """Synchronously check token cache without opening SQLite."""
         if not raw_token:
             return True, None
         t_hash = hash_token(raw_token)
-        self._sync_epoch_cache("token")
-        key = (self.db_path, t_hash)
-        now = time.time()
-        hit = _TOKEN_INFO_CACHE.get(key)
-        if not (hit and now - hit[0] < _DB_CACHE_TTL):
-            return False, None
-        cached_val = hit[1]
-        if cached_val is not None and not cached_val.get("revoked") and cached_val.get("expires_at"):
-            try:
-                exp_epoch = datetime.strptime(str(cached_val["expires_at"]), "%Y-%m-%d %H:%M:%S").timestamp()
-                if now >= exp_epoch:
-                    _TOKEN_INFO_CACHE.pop(key, None)
-                    return False, None
-            except ValueError:
-                pass
-        return True, (_copy_token_fast(cached_val) if cached_val is not None else None)
+        with _lock:
+            self._sync_epoch_cache("token")
+            key = (self.db_path, t_hash)
+            now = time.time()
+            hit = _TOKEN_INFO_CACHE.get(key)
+            if not (hit and now - hit[0] < _DB_CACHE_TTL):
+                return False, None
+            cached_val = hit[1]
+            if cached_val is not None and not cached_val.get("revoked") and cached_val.get("expires_at"):
+                try:
+                    exp_epoch = datetime.strptime(str(cached_val["expires_at"]), "%Y-%m-%d %H:%M:%S").timestamp()
+                    if now >= exp_epoch:
+                        _TOKEN_INFO_CACHE.pop(key, None)
+                        return False, None
+                except ValueError:
+                    pass
+            return True, (_copy_token_fast(cached_val) if cached_val is not None else None)
 
     def is_token_reauth_cached_fast(self, token_hash: str) -> Tuple[bool, bool]:
         """Synchronously check token reauth cache without opening SQLite."""
         t_hash = str(token_hash or "").strip()
         if not t_hash:
             return True, False
-        self._sync_epoch_cache("token")
-        ck = (self.db_path, t_hash)
-        hit = _REAUTH_CACHE.get(ck)
-        if hit and time.time() - hit[0] < 30.0:
-            return True, hit[1]
-        return False, False
+        with _lock:
+            self._sync_epoch_cache("token")
+            ck = (self.db_path, t_hash)
+            hit = _REAUTH_CACHE.get(ck)
+            if hit and time.time() - hit[0] < 30.0:
+                return True, hit[1]
+            return False, False
 
     def _reauth_key(self, token_hash: str) -> str:
         return f"reauth_tok:{token_hash}"
@@ -1495,26 +1593,30 @@ class GatewayDB:
         self.set_guard_state(self._reauth_key(t_hash), str(reason or "upstream_auth_expired")[:180])
         with _lock, self._conn() as conn:
             conn.execute("UPDATE mcp_tokens SET fr_auth_token_enc='' WHERE token_hash=?", (t_hash,))
-        for k in [k for k in _REAUTH_CACHE if k[0] == self.db_path and k[1] == t_hash]:
-            _REAUTH_CACHE.pop(k, None)
-        self._invalidate_token_cache(t_hash)
+            for k in [k for k in _REAUTH_CACHE if k[0] == self.db_path and k[1] == t_hash]:
+                _REAUTH_CACHE.pop(k, None)
+            self._invalidate_token_cache(t_hash)
 
     def is_token_reauth_required(self, token_hash: str) -> bool:
         t_hash = str(token_hash or "").strip()
         if not t_hash:
             return False
-        self._sync_epoch_cache("token")
-        ck = (self.db_path, t_hash)
-        now = time.time()
-        hit = _REAUTH_CACHE.get(ck)
-        if hit and now - hit[0] < 30.0:
-            return hit[1]
-        st = self.get_guard_state(self._reauth_key(t_hash))
-        val = bool(st and st[0] and (now - float(st[1] or 0.0)) < 7 * 86400)
-        if len(_REAUTH_CACHE) > 5000:
-            _REAUTH_CACHE.clear()
-        _REAUTH_CACHE[ck] = (now, val)
-        return val
+        with _lock:
+            self._sync_epoch_cache("token")
+            ck = (self.db_path, t_hash)
+            now = time.time()
+            hit = _REAUTH_CACHE.get(ck)
+            if hit and now - hit[0] < 30.0:
+                return hit[1]
+            sig_before = self._epoch_signature("token")
+            st = self.get_guard_state(self._reauth_key(t_hash))
+            val = bool(st and st[0] and (now - float(st[1] or 0.0)) < 7 * 86400)
+            if self._epoch_signature("token") != sig_before:
+                return val
+            if len(_REAUTH_CACHE) > 5000:
+                _REAUTH_CACHE.clear()
+            _REAUTH_CACHE[ck] = (now, val)
+            return val
 
     def clear_token_reauth_required(self, token_hash: str) -> None:
         t_hash = str(token_hash or "").strip()
@@ -1522,9 +1624,9 @@ class GatewayDB:
             return
         with _lock, self._conn() as conn:
             conn.execute("DELETE FROM runtime_guard_state WHERE guard_key=?", (self._reauth_key(t_hash),))
-        for k in [k for k in _REAUTH_CACHE if k[0] == self.db_path and k[1] == t_hash]:
-            _REAUTH_CACHE.pop(k, None)
-        self._bump_cache_epoch("token")
+            for k in [k for k in _REAUTH_CACHE if k[0] == self.db_path and k[1] == t_hash]:
+                _REAUTH_CACHE.pop(k, None)
+            self._bump_cache_epoch("token")
 
     def get_guard_state(self, key: str) -> Optional[Tuple[str, float]]:
         """读取跨 worker 共享的短期护栏状态 (state_value, updated_at 时间戳)。"""
@@ -1622,7 +1724,7 @@ class GatewayDB:
                 (t_hash,),
             )
             affected = cur.rowcount > 0
-        self._invalidate_token_cache(t_hash)
+            self._invalidate_token_cache(t_hash)
         return affected
 
     def revoke_token_by_hash(self, token_hash: str) -> bool:
@@ -1635,7 +1737,7 @@ class GatewayDB:
                 (th,),
             )
             affected = cur.rowcount > 0
-        self._invalidate_token_cache(th)
+            self._invalidate_token_cache(th)
         return affected
 
     def revoke_refresh_tokens_for_access(self, access_token_hash: str) -> int:
@@ -1688,19 +1790,19 @@ class GatewayDB:
                         "UPDATE mcp_tokens SET revoked = 1 WHERE token_hash = ? AND revoked = 0",
                         (s,),
                     )
-        self._invalidate_token_cache()
+            self._invalidate_token_cache()
         return n_rows
 
     def revoke_user_tokens(self, user_id: str) -> int:
         with _lock, self._conn() as conn:
             cur = conn.execute(
-                "UPDATE mcp_tokens SET revoked = 1 WHERE user_id = ? AND revoked = 0",
-                (user_id,),
+                "UPDATE mcp_tokens SET revoked = 1 WHERE (user_id = ? COLLATE NOCASE OR user_name = ? COLLATE NOCASE) AND revoked = 0",
+                (user_id, user_id),
             )
             conn.execute("DELETE FROM user_fr_sessions WHERE user_id = ?", (str(user_id),))
             n_rows = cur.rowcount
-        self._invalidate_token_cache()
-        self._invalidate_session_cache()
+            self._invalidate_token_cache()
+            self._invalidate_session_cache()
         return n_rows
 
     def save_user_fr_session(
@@ -1735,8 +1837,8 @@ class GatewayDB:
                 """,
                 (sid, uid, uname, fr_enc, pwd_enc, now_s),
             )
-        self._invalidate_token_cache()
-        self._invalidate_session_cache()
+            self._invalidate_token_cache()
+            self._invalidate_session_cache()
 
     def update_token_fr_auth(self, token_hash: str, fr_auth_token: str) -> None:
         """精准更新单个令牌绑定的底层帆软会话 Token，不覆盖同账号其它独立令牌。"""
@@ -1750,7 +1852,7 @@ class GatewayDB:
                 "UPDATE mcp_tokens SET fr_auth_token_enc=? WHERE token_hash=? AND revoked=0",
                 (fr_enc, th),
             )
-        self._invalidate_token_cache(th)
+            self._invalidate_token_cache(th)
 
     def get_user_fr_session(self, server_id: str, user_id: str) -> Optional[Dict[str, str]]:
         self._sync_epoch_cache("session")
@@ -1994,8 +2096,16 @@ class GatewayDB:
             "FROM unified_report_audit" + where_sql
         )
         with self._conn() as conn:
-            rows = conn.execute(page_sql, args + [safe_limit, safe_offset]).fetchall()
-            agg = conn.execute(agg_sql, args).fetchone()
+            if conn.in_transaction:
+                conn.commit()
+            conn.execute("BEGIN")
+            try:
+                rows = conn.execute(page_sql, args + [safe_limit, safe_offset]).fetchall()
+                agg = conn.execute(agg_sql, args).fetchone()
+                conn.commit()
+            except BaseException:
+                conn.rollback()
+                raise
         return {
             "items": [_enrich_audit_row(r) for r in rows],
             "total": int(agg["total"] or 0) if agg else 0,
@@ -2038,32 +2148,40 @@ class GatewayDB:
         day_start = now_dt.strftime("%Y-%m-%d 00:00:00")
         day_end = (now_dt.replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=1)).strftime("%Y-%m-%d %H:%M:%S")
         with self._conn() as conn:
-            agg = conn.execute(
-                """
-                SELECT
-                  COUNT(DISTINCT CASE WHEN channel IN ('WEB_VIEW','WEB_QUERY','MCP','REST') THEN user_id END) AS view_users,
-                  COALESCE(SUM(CASE WHEN channel LIKE 'MCP%' THEN 1 ELSE 0 END), 0) AS mcp_calls,
-                  COALESCE(SUM(CASE WHEN risk_level = 'HIGH' THEN 1 ELSE 0 END), 0) AS high_risk,
-                  COALESCE(SUM(CASE WHEN action IN ('export_excel_native_stream','export_csv_native_stream','export_excel_fvs','export','download','fr_toolbar_export') THEN 1 ELSE 0 END), 0) AS download_events,
-                  COUNT(DISTINCT CASE WHEN token_prefix <> '' THEN token_prefix END) AS active_tokens
-                FROM unified_report_audit
-                WHERE event_time >= ? AND event_time < ?
-                """,
-                (day_start, day_end),
-            ).fetchone()
-            by_channel = conn.execute(
-                """
-                SELECT channel,
-                       COUNT(*) AS calls,
-                       COUNT(DISTINCT user_id) AS users,
-                       COUNT(DISTINCT CASE WHEN token_prefix <> '' THEN token_prefix END) AS tokens
-                FROM unified_report_audit
-                WHERE event_time >= ? AND event_time < ?
-                GROUP BY channel
-                ORDER BY calls DESC
-                """,
-                (day_start, day_end),
-            ).fetchall()
+            if conn.in_transaction:
+                conn.commit()
+            conn.execute("BEGIN")
+            try:
+                agg = conn.execute(
+                    """
+                    SELECT
+                      COUNT(DISTINCT CASE WHEN channel IN ('WEB_VIEW','WEB_QUERY','MCP','REST') THEN user_id END) AS view_users,
+                      COALESCE(SUM(CASE WHEN channel LIKE 'MCP%' THEN 1 ELSE 0 END), 0) AS mcp_calls,
+                      COALESCE(SUM(CASE WHEN risk_level = 'HIGH' THEN 1 ELSE 0 END), 0) AS high_risk,
+                      COALESCE(SUM(CASE WHEN action IN ('export_excel_native_stream','export_csv_native_stream','export_excel_fvs','export','download','fr_toolbar_export') THEN 1 ELSE 0 END), 0) AS download_events,
+                      COUNT(DISTINCT CASE WHEN token_prefix <> '' THEN token_prefix END) AS active_tokens
+                    FROM unified_report_audit
+                    WHERE event_time >= ? AND event_time < ?
+                    """,
+                    (day_start, day_end),
+                ).fetchone()
+                by_channel = conn.execute(
+                    """
+                    SELECT channel,
+                           COUNT(*) AS calls,
+                           COUNT(DISTINCT user_id) AS users,
+                           COUNT(DISTINCT CASE WHEN token_prefix <> '' THEN token_prefix END) AS tokens
+                    FROM unified_report_audit
+                    WHERE event_time >= ? AND event_time < ?
+                    GROUP BY channel
+                    ORDER BY calls DESC
+                    """,
+                    (day_start, day_end),
+                ).fetchall()
+                conn.commit()
+            except BaseException:
+                conn.rollback()
+                raise
         return {
             "today_view_users": agg["view_users"],
             "today_mcp_calls": agg["mcp_calls"],

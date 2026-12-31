@@ -1752,60 +1752,162 @@ class _MCPAuthASGIApp:
         reauth_state: Dict[str, bool] = {"v": False}
         reauth_tok = _mcp_upstream_reauth.set(reauth_state)
         pending_start: List[Any] = []
+        buffered_bodies: List[Dict[str, Any]] = []
+        buffer_body_enabled = False
+        response_finished = False
+
+        req_path = str(scope.get("path") or "")
+        root_path = str(scope.get("root_path") or "")
+        is_mcp_path = (
+            req_path in ("/", "/mcp", "/mcp/")
+            or req_path.startswith("/mcp/")
+            or root_path.rstrip("/").endswith("/mcp")
+        )
+
+        req_body_chunks: List[bytes] = []
+        req_body_size = 0
+        req_body_done = False
+        req_id_cache: List[Any] = []
+
+        async def _wrapped_receive():
+            nonlocal req_body_size, req_body_done
+            msg = await receive()
+            if msg.get("type") == "http.request" and not req_body_done:
+                chunk = msg.get("body") or b""
+                if req_body_size + len(chunk) <= 2 * 1024 * 1024:
+                    req_body_chunks.append(chunk)
+                    req_body_size += len(chunk)
+                else:
+                    req_body_chunks.clear()
+                    req_body_done = True
+                if not msg.get("more_body", False):
+                    req_body_done = True
+            return msg
+
+        def _request_rpc_id():
+            if req_id_cache:
+                return req_id_cache[0]
+            rid = None
+            try:
+                raw = b"".join(req_body_chunks)
+                if raw.strip():
+                    obj = json.loads(raw.decode("utf-8", errors="replace"))
+                    if isinstance(obj, dict) and "id" in obj:
+                        rid = obj.get("id")
+                    elif isinstance(obj, list):
+                        for item in obj:
+                            if isinstance(item, dict) and "id" in item:
+                                rid = item.get("id")
+                                break
+            except Exception:
+                rid = None
+            req_id_cache.append(rid)
+            return rid
+
+        def _wants_body_buffer(start_msg: Dict[str, Any]) -> bool:
+            hdr_map = {
+                (k.decode("latin-1") if isinstance(k, bytes) else str(k)).lower():
+                (v.decode("latin-1") if isinstance(v, bytes) else str(v))
+                for k, v in (start_msg.get("headers") or [])
+            }
+            ctype = hdr_map.get("content-type", "").lower()
+            disp = hdr_map.get("content-disposition", "").lower()
+            if "application/json" in ctype or "+json" in ctype:
+                return True
+            if not is_mcp_path:
+                return False
+            if "text/event-stream" in ctype or "application/octet-stream" in ctype or "attachment" in disp:
+                return False
+            return True
+
+        async def _flush_reauth_or_buffered() -> None:
+            nonlocal response_finished
+            if response_finished or not pending_start:
+                return
+            st = dict(pending_start[0])
+            if reauth_state.get("v"):
+                payload_b = json.dumps(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": _request_rpc_id(),
+                        "error": {
+                            "code": -32001,
+                            "message": "UPSTREAM_AUTH_EXPIRED: 帆软登录态已失效或被顶出，请重新登录 MCP 网关授权",
+                        },
+                    },
+                    ensure_ascii=False,
+                ).encode("utf-8")
+                hdrs = [
+                    (k, v) for k, v in st.get("headers") or []
+                    if k.lower() not in (b"content-type", b"content-length", b"www-authenticate", b"cache-control")
+                ]
+                hdrs.append((b"content-type", b"application/json; charset=utf-8"))
+                hdrs.append((b"content-length", str(len(payload_b)).encode("ascii")))
+                hdrs.append((
+                    b"www-authenticate",
+                    f'Bearer resource_metadata="{pub_base}/.well-known/oauth-protected-resource"'.encode("ascii"),
+                ))
+                hdrs.append((b"cache-control", b"no-store"))
+                st["status"] = 401
+                st["headers"] = hdrs
+                pending_start.clear()
+                buffered_bodies.clear()
+                response_finished = True
+                await send(st)
+                await send({"type": "http.response.body", "body": payload_b, "more_body": False})
+                return
+            pending_start.pop(0)
+            bodies = list(buffered_bodies)
+            buffered_bodies.clear()
+            response_finished = True
+            await send(st)
+            if not bodies:
+                await send({"type": "http.response.body", "body": b"", "more_body": False})
+            else:
+                for m in bodies:
+                    await send(m)
 
         async def _wrapped_send(message):
-            if message["type"] == "http.response.start" and not pending_start:
+            nonlocal buffer_body_enabled, response_finished
+            mtype = message["type"]
+            if mtype == "http.response.start" and not pending_start and not response_finished:
                 pending_start.append(message)
+                buffer_body_enabled = _wants_body_buffer(message)
                 return
-            if message["type"] == "http.response.body":
-                if pending_start and not message.get("more_body", False):
-                    if reauth_state.get("v"):
-                        payload_b = json.dumps(
-                            {
-                                "jsonrpc": "2.0",
-                                "id": None,
-                                "error": {
-                                    "code": -32001,
-                                    "message": "UPSTREAM_AUTH_EXPIRED: 帆软登录态已失效或被顶出，请重新登录 MCP 网关授权",
-                                },
-                            },
-                            ensure_ascii=False,
-                        ).encode("utf-8")
-                        st = dict(pending_start[0])
-                        hdrs = [
-                            (k, v) for k, v in st.get("headers") or []
-                            if k.lower() not in (b"content-length", b"www-authenticate")
-                        ]
-                        hdrs.append((b"content-length", str(len(payload_b)).encode("ascii")))
-                        hdrs.append((
-                            b"www-authenticate",
-                            f'Bearer resource_metadata="{pub_base}/.well-known/oauth-protected-resource"'.encode("ascii"),
-                        ))
-                        hdrs.append((b"cache-control", b"no-store"))
-                        st["status"] = 401
-                        st["headers"] = hdrs
-                        pending_start.clear()
-                        await send(st)
-                        await send({"type": "http.response.body", "body": payload_b, "more_body": False})
-                        return
+            if mtype == "http.response.body":
+                if response_finished:
+                    return
+                if not pending_start:
+                    await send(message)
+                    return
+                if not buffer_body_enabled:
                     st = pending_start.pop(0)
                     await send(st)
-                elif pending_start:
-                    st = pending_start.pop(0)
-                    await send(st)
-                await send(message)
+                    await send(message)
+                    if not message.get("more_body", False):
+                        response_finished = True
+                    return
+                body_copy = dict(message)
+                buffered_bodies.append(body_copy)
+                if not message.get("more_body", False):
+                    await _flush_reauth_or_buffered()
                 return
-            if pending_start:
-                st = pending_start.pop(0)
-                await send(st)
+            if pending_start and not response_finished:
+                await _flush_reauth_or_buffered()
             await send(message)
 
         try:
-            await self.inner_app(scope, receive, _wrapped_send)
+            await self.inner_app(scope, _wrapped_receive, _wrapped_send)
         finally:
-            if pending_start:
-                st = pending_start.pop(0)
-                await send(st)
+            if pending_start and not response_finished:
+                if reauth_state.get("v"):
+                    await _flush_reauth_or_buffered()
+                else:
+                    st = pending_start.pop(0)
+                    await send(st)
+                    for m in buffered_bodies:
+                        await send(m)
+                    buffered_bodies.clear()
             mcp_request_ctx.reset(mcp_tok)
             _mcp_upstream_reauth.reset(reauth_tok)
             _request_ctx.reset(token)

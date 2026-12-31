@@ -55,6 +55,8 @@
     settingsOriginal: null,
     settingsDirty: false,
     settingsVersion: 0,
+    maskPreviewSeq: 0,
+    reportsSeq: 0,
     iframeTimer: null,
   };
 
@@ -143,9 +145,27 @@
       : await resp.text().catch(() => '');
     if (!resp.ok) {
       const statusHints = { 429: '请求过于频繁（限流）', 502: '上游服务异常', 503: '服务暂时不可用', 504: '请求处理超时' };
-      const rawDetail = (data && typeof data === 'object' && (data.detail || data.message))
-        || (typeof data === 'string' && data.trim() ? data.trim().slice(0, 220) : '');
-      const detail = rawDetail || statusHints[resp.status] || `HTTP ${resp.status}`;
+      const rawDetail = (data && typeof data === 'object')
+        ? (data.detail !== undefined && data.detail !== null && data.detail !== '' ? data.detail : data.message)
+        : (typeof data === 'string' && data.trim() ? data.trim().slice(0, 220) : '');
+      let detail = '';
+      if (typeof rawDetail === 'string') {
+        detail = rawDetail.trim();
+      } else if (Array.isArray(rawDetail)) {
+        detail = rawDetail.map((item) => {
+          if (item && typeof item === 'object') {
+            const loc = Array.isArray(item.loc) ? item.loc.join('.') : (item.loc != null ? String(item.loc) : '');
+            const msg = item.msg ?? item.message;
+            const text = msg != null ? String(msg) : JSON.stringify(item);
+            return loc ? `${loc}: ${text}` : text;
+          }
+          if (typeof item === 'string') return item;
+          try { return JSON.stringify(item); } catch (_e) { return String(item); }
+        }).filter(Boolean).join('; ');
+      } else if (rawDetail !== undefined && rawDetail !== null) {
+        try { detail = JSON.stringify(rawDetail); } catch (_e) { detail = String(rawDetail); }
+      }
+      detail = detail || statusHints[resp.status] || `HTTP ${resp.status}`;
       const err = new Error(detail);
       err.status = resp.status;
       err.data = data;
@@ -1000,22 +1020,36 @@
 
   async function loadReports(forceRefresh = false) {
     const epoch = state.sessionEpoch;
+    const seq = ++state.reportsSeq;
     $('report-tree').innerHTML = '<div class="tree-empty">正在加载目录树…</div>';
     try {
       const qs = forceRefresh ? '?force_refresh=true' : '';
       const res = await apiFetch(`/api/v1/reports${qs}`);
-      if (epoch !== state.sessionEpoch) return;
+      if (epoch !== state.sessionEpoch || seq !== state.reportsSeq) return;
       state.reports = Array.isArray(res.reports) ? res.reports : [];
       $('uc-count').textContent = `可见报表 ${res.count ?? state.reports.length} 张`;
+      if (state.selectedReport) {
+        const refreshed = state.reports.find((r) => r.entry_id === state.selectedReport.entry_id);
+        if (refreshed) {
+          state.selectedReport = refreshed;
+          if (state.dwellReport && state.dwellReport.entry_id === refreshed.entry_id) state.dwellReport = refreshed;
+        }
+      }
       renderReportTree();
       if (state.reports.length > 0 && !state.selectedReport) {
         selectReport(state.reports[0]);
       } else if (state.selectedReport) {
-        const refreshed = state.reports.find((r) => r.entry_id === state.selectedReport.entry_id);
-        if (refreshed) selectReport(refreshed, { keepQuery: true });
+        const refreshed = state.selectedReport;
+        $('stage-report-title').textContent = refreshed.name || refreshed.entry_id;
+        $('stage-report-crumb').textContent = refreshed.folder ? `· ${refreshed.folder}` : '· 根目录';
+        const typeEl = $('stage-report-type');
+        typeEl.textContent = String(refreshed.report_type || 'cpt').toUpperCase();
+        document.querySelectorAll('#report-tree .tree-item').forEach((el) => {
+          el.classList.toggle('active', el.dataset.entryId === refreshed.entry_id);
+        });
       }
     } catch (err) {
-      if (epoch !== state.sessionEpoch) return;
+      if (epoch !== state.sessionEpoch || seq !== state.reportsSeq) return;
       $('report-tree').innerHTML = `<div class="tree-empty" style="color:var(--red-700);">加载失败：${esc(err.message)}</div>`;
     }
   }
@@ -1724,7 +1758,7 @@
 
   function fmtLocalMinute(d) {
     const pad = (n) => String(n).padStart(2, '0');
-    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
   }
 
   function computeQuickTimeRange(key, now = new Date()) {
@@ -1761,7 +1795,6 @@
   }
 
   function buildAuditQueryParams() {
-    if (auditQuickTime) applyQuickTimeToInputs(auditQuickTime);
     const qs = new URLSearchParams();
     if (state.auditCategory && state.auditCategory !== 'all') qs.set('category', state.auditCategory);
     const mapping = [
@@ -1931,8 +1964,7 @@
     updateAuditAdvBadge();
     try {
       const res = await apiFetch(`/api/audit/page?${qs.toString()}`, { signal: ctrl.signal });
-      const latestFilterSig = buildAuditQueryParams().toString();
-      if (seq !== state.auditSeq || epoch !== state.sessionEpoch || filterSig !== latestFilterSig) return;
+      if (seq !== state.auditSeq || epoch !== state.sessionEpoch) return;
       const list = Array.isArray(res?.items) ? res.items : (Array.isArray(res) ? res : []);
       state.auditRows = list;
       state.auditTotal = Math.max(0, Number(res?.total ?? list.length) || 0);
@@ -2183,12 +2215,16 @@
   }
 
   function markMaskSettingsDirty() {
-    state.settingsDirty = true;
+    try { state.settingsDirty = computeSettingsDirty(); } catch (_e) { state.settingsDirty = true; }
     const hint = $('settings-save-hint');
-    if (hint) { hint.textContent = '有未保存的配置修改（含脱敏规则）'; hint.style.color = 'var(--amber-700)'; }
+    if (hint) {
+      hint.textContent = state.settingsDirty ? '有未保存的配置修改（含脱敏规则）' : '配置已是最新，无未保存修改';
+      hint.style.color = state.settingsDirty ? 'var(--amber-700)' : 'var(--slate-500)';
+    }
   }
 
   async function runMaskRulesPreview() {
+    const seq = ++state.maskPreviewSeq;
     const out = $('mask-preview-out');
     const samples = {
       '手机号': '13812345678', '手机销量': '2500', '身份证': '110101199003077777',
@@ -2206,6 +2242,7 @@
         method: 'POST',
         body: { rules: readMaskRulesFromEditor(), samples, include_inline: includeInline },
       });
+      if (seq !== state.maskPreviewSeq) return;
       const rMap = res.results || {};
       const mMap = res.matched_rules || {};
       const eMap = res.excluded_reasons || {};
@@ -2229,6 +2266,7 @@
         </table>`;
       }
     } catch (err) {
+      if (seq !== state.maskPreviewSeq) return;
       if (out) out.innerHTML = `<div style="padding:10px;color:var(--red-700);" class="text-xs">预览失败：${esc(err.message)}</div>`;
     }
   }
@@ -2296,13 +2334,29 @@
     const raw = el.value.trim();
     const lbl = (el.closest('.field')?.querySelector('label') || el.labels?.[0])?.textContent?.trim() || f.id;
     const fail = (msg) => { const e = new Error(`「${lbl}」${msg}`); e.fieldId = f.id; return e; };
-    if (f.kind === 'text') return raw;
+    if (f.kind === 'text') {
+      if (el.required && !raw) throw fail('不能为空');
+      return raw;
+    }
     if (f.kind === 'list') return raw.split(/[,，]/).map((s) => s.trim()).filter(Boolean);
     if (raw === '') throw fail('不能为空');
-    const n = f.kind === 'int' ? Number(raw) : parseFloat(raw);
+    const n = Number(raw);
     if (!Number.isFinite(n) || (f.kind === 'int' && !Number.isInteger(n))) throw fail(f.kind === 'int' ? '必须是整数' : '必须是数字');
-    if (f.min != null && n < f.min) throw fail(`不能小于 ${f.min}（当前 ${n}）`);
-    if (f.max != null && n > f.max) throw fail(`不能大于 ${f.max}（当前 ${n}）`);
+    const minAttr = el.getAttribute('min');
+    const maxAttr = el.getAttribute('max');
+    const minV = f.min != null ? f.min : (minAttr !== null && minAttr !== '' ? Number(minAttr) : null);
+    const maxV = f.max != null ? f.max : (maxAttr !== null && maxAttr !== '' ? Number(maxAttr) : null);
+    if (minV != null && n < minV) throw fail(`不能小于 ${minV}（当前 ${n}）`);
+    if (maxV != null && n > maxV) throw fail(`不能大于 ${maxV}（当前 ${n}）`);
+    const stepAttr = el.getAttribute('step');
+    if (stepAttr && stepAttr !== 'any') {
+      const step = Number(stepAttr);
+      const base = minV != null ? minV : 0;
+      const rem = Math.abs((n - base) % step);
+      if (Number.isFinite(step) && step > 0 && rem > 1e-9 && Math.abs(rem - step) > 1e-9) {
+        throw fail(`必须按 ${step} 的步长填写（当前 ${n}）`);
+      }
+    }
     return n;
   }
 
@@ -2389,7 +2443,12 @@
       const form = $('settings-form');
       if (form) {
         const badVisible = Array.from(form.querySelectorAll('input, select')).find((el) => el.offsetParent !== null && !el.checkValidity());
-        if (badVisible) { badVisible.reportValidity(); return; }
+        if (badVisible) {
+          const lbl = (badVisible.closest('.field')?.querySelector('label') || badVisible.labels?.[0])?.textContent?.trim() || badVisible.id;
+          const err = new Error(`「${lbl}」${badVisible.validationMessage || '输入无效'}`);
+          err.fieldId = badVisible.id;
+          throw err;
+        }
       }
       const next = {};
       SETTINGS_SCHEMA.forEach((f) => {
@@ -2400,8 +2459,26 @@
       const wfEnd = SETTINGS_SCHEMA.find((f) => f.isWorkEnd);
       const lo = readFieldValue(wfStart);
       const hi = readFieldValue(wfEnd);
-      if (!(hi > lo)) throw new Error(`工作时间「止」(${hi}) 必须大于「起」(${lo})，请检查后再保存`);
+      if (!(hi > lo)) {
+        const err = new Error(`工作时间「止」(${hi}) 必须大于「起」(${lo})，请检查后再保存`);
+        err.fieldId = 'cfg-alert-work-end';
+        throw err;
+      }
       next.alert_work_hours = [lo, hi];
+      const maskBody = $('mask-rules-body');
+      if (maskBody) {
+        const ruleRows = Array.from(maskBody.querySelectorAll('tr')).filter((tr) => tr.querySelector('.mr-keywords'));
+        for (let i = 0; i < ruleRows.length; i++) {
+          const kwInput = ruleRows[i].querySelector('.mr-keywords');
+          const kws = String(kwInput.value || '').split(/[,，]/).map((s) => s.trim()).filter(Boolean);
+          if (!kws.length) {
+            const rName = ruleRows[i].querySelector('.mr-name')?.value?.trim();
+            const err = new Error(`脱敏规则第 ${i + 1} 行${rName ? `「${rName}」` : ''}至少需要填写一个关键词，请填写后再保存`);
+            err.focusEl = kwInput;
+            throw err;
+          }
+        }
+      }
       next.mask_field_rules = readMaskRulesFromEditor();
       const patch = {};
       Object.keys(next).forEach((k) => {
@@ -2409,6 +2486,8 @@
         if (JSON.stringify(before) !== JSON.stringify(next[k])) patch[k] = next[k];
       });
       if (!Object.keys(patch).length) {
+        state.settingsDirty = false;
+        if (hint) { hint.style.color = 'var(--slate-500)'; hint.textContent = '没有需要保存的修改'; }
         toast('没有需要保存的修改', 'info');
         return;
       }
@@ -2498,8 +2577,8 @@
         btn.disabled = false;
       }
     } catch (err) {
-      if (err && err.fieldId) {
-        const targetEl = $(err.fieldId);
+      if (err && (err.fieldId || err.focusEl)) {
+        const targetEl = err.focusEl || $(err.fieldId);
         const pane = targetEl?.closest('.settings-pane');
         if (pane?.dataset.spane) switchSettingsTab(pane.dataset.spane);
         setTimeout(() => {
@@ -2522,7 +2601,11 @@
     }
     cb.disabled = true;
     try {
-      await apiFetch('/api/settings', { method: 'POST', body: { audit_queue_healthy: !turningDown } });
+      const res = await apiFetch('/api/settings', { method: 'POST', body: { audit_queue_healthy: !turningDown } });
+      if (res && Number.isFinite(Number(res.settings_version))) {
+        state.settingsVersion = Number(res.settings_version);
+      }
+      if (state.settingsOriginal) state.settingsOriginal.audit_queue_healthy = !turningDown;
       toast(turningDown ? '模拟故障已开启' : '审计保护已恢复', turningDown ? 'warn' : 'success');
     } catch (err) {
       cb.checked = !turningDown;
@@ -2707,7 +2790,7 @@
   $('btn-refresh-my-logs').addEventListener('click', loadMyLogs);
   $('btn-my-log-filter')?.addEventListener('click', loadMyLogs);
   $('my-log-status')?.addEventListener('change', loadMyLogs);
-  $('my-log-keyword')?.addEventListener('keydown', (e) => { if (e.key === 'Enter') loadMyLogs(); });
+  $('my-log-keyword')?.addEventListener('keydown', (e) => { if (e.key === 'Enter' && !e.isComposing && e.keyCode !== 229) loadMyLogs(); });
   $('btn-refresh-audit').addEventListener('click', refreshActiveAuditPane);
   $('btn-audit-filter').addEventListener('click', loadAuditLogs);
   $('btn-audit-reset')?.addEventListener('click', () => resetAuditFilters(true));
@@ -2760,7 +2843,7 @@
     });
   });
   ['audit-keyword', 'audit-user', 'audit-report'].forEach((id) => {
-    $(id)?.addEventListener('keydown', (e) => { if (e.key === 'Enter') loadAuditLogs(); });
+    $(id)?.addEventListener('keydown', (e) => { if (e.key === 'Enter' && !e.isComposing && e.keyCode !== 229) loadAuditLogs(); });
   });
   $('audit-page-size')?.addEventListener('change', (e) => {
     auditPageSize = Number(e.target.value) || 50;
@@ -2843,16 +2926,21 @@
   });
   $('mask-rules-body')?.addEventListener('input', markMaskSettingsDirty);
   $('mask-rules-body')?.addEventListener('change', markMaskSettingsDirty);
+  const refreshSettingsDirtyFromForm = () => {
+    try { state.settingsDirty = computeSettingsDirty(); } catch (_e) { state.settingsDirty = true; }
+    const hint = $('settings-save-hint');
+    if (hint) {
+      hint.textContent = state.settingsDirty ? '有未保存的配置修改' : '配置已是最新，无未保存修改';
+      hint.style.color = state.settingsDirty ? 'var(--amber-700)' : 'var(--slate-500)';
+    }
+  };
   $('view-settings').addEventListener('input', (e) => {
     if (!e.target.id || !e.target.id.startsWith('cfg-') || e.target.id === 'cfg-sim-audit-down') return;
-    state.settingsDirty = true;
-    const hint = $('settings-save-hint');
-    hint.textContent = '有未保存的配置修改';
-    hint.style.color = 'var(--amber-700)';
+    refreshSettingsDirtyFromForm();
   });
   $('view-settings').addEventListener('change', (e) => {
-    if (e.target.type === 'checkbox' && e.target.id !== 'cfg-sim-audit-down') {
-      state.settingsDirty = true;
+    if (e.target.id && e.target.id !== 'cfg-sim-audit-down') {
+      refreshSettingsDirtyFromForm();
     }
   });
 
