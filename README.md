@@ -4,21 +4,32 @@
 
 # finereport-mcp
 
-**Enterprise FineReport 11.5 MCP & AI Gateway** — Zero-config RBAC, high-fidelity `.cpt`/`.frm`/`.fvs` parsing, server-side analytics, zero-copy streaming Excel export, encrypted multi-worker cache, and bank-grade audit security.
+**Enterprise FineReport 11.5 MCP & AI Gateway (Built on FineReport Open Platform Plugin)** — Zero-config RBAC, high-fidelity `.cpt`/`.frm`/`.fvs` parsing, server-side analytics, zero-copy streaming Excel export, encrypted multi-worker cache, and bank-grade audit security.
 
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/python-3.10%2B-3776AB.svg)](pyproject.toml)
+[![FineReport](https://img.shields.io/badge/FineReport-11.5%20Open%20Platform-0EA5E9.svg)](#前置条件帆软开放平台插件)
 [![MCP](https://img.shields.io/badge/MCP-2.x%20(HTTP%20%2B%20stdio)-10B981.svg)](#mcp-与-rest-接入)
 [![OAuth](https://img.shields.io/badge/OAuth-2.1%20PKCE-6366F1.svg)](#workbuddy--cursorstreamable-http--oauth-21-pkce)
 [![Tests](https://img.shields.io/badge/offline%20tests-46%20passed-22C55E.svg)](CONTRIBUTING.md)
 
-`finereport-mcp` 将现有的 **FineReport 11.5** 决策系统无侵入式转化为面向 AI Agent 与企业应用的安全 **Model Context Protocol (MCP)** 服务与 REST 网关：无需重写报表 SQL、无需重建权限体系、无需向大模型暴露数据库账密。
+`finereport-mcp` 是**基于帆软 FineReport 11.5 官方「开放平台插件（Open Platform）」构建**的企业级 **Model Context Protocol (MCP)** 服务与 AI 安全网关。它依托帆软开放平台与决策系统官方接口，将现有 FineReport 报表无侵入式开放给 AI Agent 与企业应用：无需重写报表 SQL、无需重建权限体系、无需向大模型暴露数据库账密。
+
+---
+
+## 前置条件：帆软开放平台插件
+
+> **重要说明**：本项目构建在 **帆软 FineReport 11.5 官方「开放平台插件」** 基础之上，部署前请先确认目标帆软实例满足以下环境要求：
+
+- **FineReport 版本**：FineReport `11.5` 决策系统（需支持 `/webroot/decision/v10/...` 接口）。
+- **必装插件**：已在帆软决策系统安装并启用官方 **「开放平台插件（Open Platform）」**（用于目录树 `/v10/view/entry/tree`、用户态认证与官方报表入口访问，实现零配置对齐决策系统权限；**不需要**安装后台单点登录插件）。
+- **可选应用凭据**：如需启用开放平台签名鉴权，可在网关管理后台「帆软服务器配置」中填写开放平台的 `open_client_id` 与 `open_secret`（系统以 Fernet 加密存储）。
 
 ---
 
 ## 方案对比
 
-| 维度 | Text-to-SQL | FineReport 开放平台 `/ds/data` | `finereport-mcp` |
+| 维度 | Text-to-SQL | 直接调用开放平台 `/ds/data` | `finereport-mcp`（基于开放平台插件） |
 | --- | --- | --- | --- |
 | **权限复用** | 需从零重建行/列/目录权限 | 需逐数据集映射鉴权 | **零配置复用 FineReport 原生 RBAC** |
 | **复杂报表保真度** | 丢失公式、合计行与多级表头 | 仅原始数据集，无合并表头与 KPI | **多级表头 CPT、表单 KV、FVS 指标与官方预览同源** |
